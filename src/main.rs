@@ -1,6 +1,7 @@
 mod control;
 mod archive;
 mod bookmarks;
+mod cdp_guard;
 mod cookies;
 mod db;
 mod extensions;

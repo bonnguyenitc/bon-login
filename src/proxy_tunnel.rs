@@ -92,7 +92,7 @@ struct ParsedClientRequest {
     body_prefix: Vec<u8>,
 }
 
-async fn read_until_double_crlf(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) async fn read_until_double_crlf(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     loop {

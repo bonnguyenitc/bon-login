@@ -908,6 +908,8 @@ pub struct RunningProcess {
     launched_at: std::time::Instant,
 }
 
+    /// Held for its lifetime: `info.cdp_port` and `info.ws_url` point at it.
+    _cdp_guard: Option<crate::cdp_guard::CdpGuard>,
 impl RunningProcess {
     pub fn is_process_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -1068,6 +1070,7 @@ impl RuntimeSupervisor {
             launched_at: std::time::Instant::now(),
         });
     }
+            _cdp_guard: None,
 
     pub fn contains_owned(&self, profile_id: &str) -> bool {
         self.processes
@@ -1491,11 +1494,15 @@ pub(crate) async fn launch_profile_with_kernel_in(
     };
     let info = RuntimeInfo {
         pid,
-        cdp_port,
+        cdp_port: cdp_guard.local_port(),
         ws_url: ws_url.clone(),
         local_proxy_port,
     };
     let mut saw_window = false;
+    // Every published endpoint is the guard's, so no client's `Runtime.enable` leaks to pages.
+    // Fail-closed: no guard, no launch (the tunnel and child guards clean up on this early return).
+    let cdp_guard = crate::cdp_guard::CdpGuard::start(cdp_port)?;
+    let ws_url = ws_url.replacen(&format!(":{cdp_port}/"), &format!(":{}/", cdp_guard.local_port()), 1);
     for i in 0..135 {
         if cdp_has_open_window(cdp_port) == Some(true) {
             saw_window = true;
@@ -1550,6 +1557,7 @@ pub(crate) async fn launch_profile_with_kernel_in(
 // Built-in `vercel-labs/agent-browser` Runner, Cookie Robot & State Manager
 // ---------------------------------------------------------------------------
 
+            _cdp_guard: Some(cdp_guard),
 /// A wedged agent-browser daemon must not block Stop/Quit (SIGTERM is sent after the cookie flush).
 const AGENT_BROWSER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -5816,7 +5824,8 @@ mod tests {
         let info1 = r1.unwrap().unwrap();
         let info2 = r2.unwrap().unwrap();
         assert_eq!(info1.pid, info2.pid, "single-flight callers must share the same child PID");
-        assert_eq!(info1.cdp_port, cdp_port);
+        assert_ne!(info1.cdp_port, cdp_port, "published CDP port must be the guard, not the raw port");
+        assert_eq!(cdp_has_open_window(info1.cdp_port), cdp_has_open_window(cdp_port), "guard must relay plain CDP HTTP");
 
         let spawns = std::fs::read_to_string(&spawn_log).unwrap_or_default();
         assert_eq!(
