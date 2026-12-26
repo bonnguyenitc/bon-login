@@ -206,9 +206,6 @@ pub mod win {
         fn PostMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> i32;
         fn ShowWindow(hwnd: Handle, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: Handle) -> i32;
-        fn GetWindowLongW(hwnd: Handle, index: i32) -> i32;
-        fn SetWindowLongW(hwnd: Handle, index: i32, value: i32) -> i32;
-        fn SetLayeredWindowAttributes(hwnd: Handle, key: u32, alpha: u8, flags: u32) -> i32;
         fn EnumDisplayMonitors(
             hdc: Handle,
             clip: *const Rect,
@@ -293,27 +290,6 @@ pub mod win {
         const WM_CLOSE: u32 = 0x0010;
         for w in main_windows(pid) {
             unsafe { PostMessageW(w, WM_CLOSE, 0, 0) };
-        }
-    }
-
-    /// Hidden windows stay "visible" to Chromium, so pages keep rendering: fully transparent, click-through,
-    /// and without a taskbar button (the shell only rereads that style on a hide/show).
-    pub fn set_windows_hidden(pid: u32, hidden: bool) {
-        const GWL_EXSTYLE: i32 = -20;
-        const HIDDEN: i32 = 0x0008_0000 | 0x20 | 0x80; // WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
-        const LWA_ALPHA: u32 = 2;
-        const SW_HIDE: i32 = 0;
-        const SW_SHOWNA: i32 = 8;
-        for w in main_windows(pid) {
-            unsafe {
-                let style = GetWindowLongW(w, GWL_EXSTYLE);
-                ShowWindow(w, SW_HIDE);
-                SetWindowLongW(w, GWL_EXSTYLE, if hidden { style | HIDDEN } else { style & !HIDDEN });
-                if hidden {
-                    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
-                }
-                ShowWindow(w, SW_SHOWNA);
-            }
         }
     }
 

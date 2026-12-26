@@ -16,10 +16,6 @@ _Avoid_: AppData, store, bucket
 The coordinator governing the live lifecycle of browser sessions—enforcing fail-closed proxy checks on launch, reconciling active windows, and flushing cookies on shutdown regardless of whether a session was started interactively or headless.
 _Avoid_: ProcessManager, daemon, runner
 
-**LiveView**:
-The BonLogin screen where running profiles appear as live tiles in one window. A **docked** profile has its real browser window hidden and is seen only here.
-_Avoid_: Embed, remote desktop, preview
-
 **SavedProxy**:
 A reusable upstream HTTP or SOCKS5 proxy endpoint managed in the proxy pool, optionally carrying an expiration date, rotation webhook, and cached exit GeoIP.
 _Avoid_: ProxyServer, node

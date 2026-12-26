@@ -37,8 +37,7 @@ bon-login sync <short_id|name>
 # Tile all running browser windows into a clean screen grid
 bon-login arrange [--size 960,600]
 
-# Hide a running browser's real window (it keeps running, visible in the app's Live view), or show it again
-bon-login dock <short_id|name|--group <g>|--all>
+# Bring a running browser window to the front
 bon-login focus <short_id|name>
 
 # Human-type text character-by-character via CDP Input.dispatchKeyEvent (bypasses paste blockers)

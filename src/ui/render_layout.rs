@@ -1,7 +1,7 @@
 use super::*;
 
 impl Render for BonLoginApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.banner_message != self.banner_timer_for {
             self.banner_timer_for = self.banner_message.clone();
             if let Some(msg) = self.banner_message.clone()
@@ -51,16 +51,8 @@ impl Render for BonLoginApp {
                 }
             }
             WorkspaceView::Extensions => "Extensions",
-            WorkspaceView::Live => "Live",
         };
         let app_entity = cx.entity().clone();
-        let live_view = if active_view == WorkspaceView::Live {
-            Some(self.render_live_view(window, cx))
-        } else {
-            // Leaving the view ends every stream.
-            self.live_tiles.clear();
-            None
-        };
 
         div()
             .relative()
@@ -217,12 +209,6 @@ impl Render for BonLoginApp {
                                         crate::ui::theme::sf_label("\u{100688}   Profiles"),
                                         is_profiles_nav_active,
                                         WorkspaceView::Profiles,
-                                        cx,
-                                    ))
-                                    .child(sidebar_nav_item(
-                                        crate::ui::theme::sf_label("\u{100add}   Live"),
-                                        active_view == WorkspaceView::Live,
-                                        WorkspaceView::Live,
                                         cx,
                                     ))
                                     .child(sidebar_nav_item(
@@ -1220,7 +1206,6 @@ impl Render for BonLoginApp {
                         WorkspaceView::Extensions => {
                             render_extensions_view(self, cx).into_any_element()
                         }
-                        WorkspaceView::Live => live_view.unwrap_or_else(|| div().into_any_element()),
                     }),
             )
             )

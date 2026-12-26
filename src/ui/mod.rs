@@ -1,5 +1,4 @@
 pub mod flow_builder;
-pub mod live_view;
 pub mod popup_modals;
 pub mod profile_list;
 pub mod profile_modal;
@@ -57,7 +56,6 @@ gpui_kit::actions!(
         SwitchToProfilesAction,
         SwitchToProxiesAction,
         SwitchToExtensionsAction,
-        SwitchToLiveAction,
         StopAllProfilesAction,
         LaunchOrStopSelectedAction,
         CopyAgentCliSelectedAction,
@@ -96,7 +94,6 @@ pub enum WorkspaceView {
     Proxies,
     EditProfile,
     Extensions,
-    Live,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,9 +290,6 @@ pub struct BonLoginApp {
     pub batch_move_group_input: Entity<InputState>,
     pub new_tag_input: Entity<InputState>,
     pub active_view: WorkspaceView,
-    pub live_tiles: HashMap<String, Entity<live_view::LiveTile>>,
-    /// Profile shown alone in the Live view; `None` shows the grid.
-    pub live_solo: Option<String>,
     pub modal: Option<ProfileModalState>,
     pub batch_prefix_input: Entity<InputState>,
     pub batch_selected_group: String,
@@ -491,22 +485,6 @@ impl BonLoginApp {
             });
         });
 
-        // A browser that outlives BonLogin must not stay hidden.
-        cx.on_app_quit(|app, _| {
-            let hidden: Vec<_> = app
-                .running_profiles()
-                .into_iter()
-                .filter(|(p, info)| info.docked && !app.supervisor.contains_owned(&p.id))
-                .collect();
-            let root = app.workspace_root.clone();
-            async move {
-                for (p, info) in hidden {
-                    let _ = crate::launcher::cdp_focus_window_in(&root, &p.id, info.pid, info.cdp_port, &info.ws_url);
-                }
-            }
-        })
-        .detach();
-
         let monitor_sup = supervisor.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -653,8 +631,6 @@ impl BonLoginApp {
             batch_move_group_input,
             new_tag_input,
             active_view: WorkspaceView::Profiles,
-            live_tiles: HashMap::new(),
-            live_solo: None,
             modal: None,
             batch_prefix_input,
             batch_selected_group: initial_group,

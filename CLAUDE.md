@@ -34,7 +34,7 @@ Agents working in this repository MUST proactively use the 12 TypeSafe Jev MCP j
      - **Headless CLI Control Plane & Stealth Guardrails (`bon-login list|launch|stop|sync|agent`):** Binary `bon-login` hỗ trợ AI Agent điều khiển trực tiếp từ terminal (`bon-login list`, `bon-login launch <id|name> [--pin-tab <tag>] [--url <u>]`, `bon-login sync <id>`, `bon-login stop <id|--all>`, và `bon-login agent <id> <args...>`). Chế độ `bon-login agent` tự động chặn các cờ/lệnh CDP `Emulation.*` làm lộ vân tay (`set viewport|device|geo|media|headers`, `--user-agent`, `--proxy`) và đồng bộ trạng thái 2 chiều với giao diện GPUI qua `bon_runtime.json`.
      - **Quy tắc Bắt buộc Đồng bộ 1:1 giữa UI và CLI (Default UI ↔ CLI Parity):** Mọi tính năng mới hoặc thay đổi hành vi trong BonLogin **bắt buộc phải được triển khai đồng thời trên cả giao diện GPUI (`src/ui/`) lẫn Headless CLI (`src/launcher.rs` + `print_cli_help`)** làm mặc định, tuyệt đối không đợi người dùng nhắc.
      - **KHÔNG nhúng `jev-ultrafast` vào lõi:** Vì `jev-ultrafast` gọi `Emulation.setDeviceMetricsOverride` và tiêm `window.__jevFast` vào Main World, làm hỏng vân tay Viewport/DOM trên BrowserScan/CreepJS.
-   - **Live view (một cửa sổ cho mọi profile):** GUI mở profile ở chế độ `docked`: Chromium vẫn là process headful riêng, dylib trong `build.rs` chỉ đặt cửa sổ về alpha 0 và bỏ icon Dock. Không dùng headless, không `orderOut`/minimize (trang sẽ thành `hidden`), không `Runtime.enable`/`Emulation.*`. Marker `profiles/<id>/bon_docked` là nguồn sự thật. Thông báo gửi tới dylib định danh bằng UUID trong `ws_url`, không bằng cổng (cổng công bố là của `cdp_guard`).
+   - **Dylib cửa sổ macOS (`build.rs`):** thông báo gửi tới dylib định danh browser bằng UUID trong `ws_url`, không bằng cổng (cổng công bố là của `cdp_guard`).
    - **Ghim an toàn cho tài khoản:** lần mở thành công đầu tiên ghim `kernel` và `home_country` của profile (`Database::pin_after_launch`). Không bao giờ tự nâng kernel của profile đã có lịch sử; proxy đổi quốc gia thì chặn trước khi spawn Chromium.
    - **Extension:** CRX tải từ store phải qua `verify_crx3(.., true)` (chữ ký chủ sở hữu + Chrome Web Store).
    - **MCP (`src/mcp.rs`):** mỗi tool là một lệnh CLI, mỗi lần gọi chỉ một profile; không mở tool xóa dữ liệu hay xuất bí mật.
@@ -155,7 +155,6 @@ bon-login/
     ├── proxy_tunnel.rs        # Tokio local HTTP proxy -> Upstream HTTP/SOCKS5 (ATYP 0x03, JoinSet)
     ├── cdp_guard.rs           # Relay CDP loopback: chèn Runtime.setMaxCallStackSizeToCapture{size:0} sau mọi Runtime.enable
     ├── geoip.rs               # Kiểm tra Proxy qua local tunnel (timeout 8s) -> IP, Timezone, Locale
-    ├── live.rs                # Phiên Live view của một profile: tab, screencast JPEG, input qua CDP (socket + thread riêng)
     ├── launcher.rs            # Kernel locator, cờ Stealth, Raw-WS CDP, Cookie normalizer & RuntimeSupervisor
     ├── extensions.rs          # Deep Extensions module (CRX2/3 key, MV3 agent shim, CWS sync & unpack)
     ├── flows.rs               # Deep AgentFlows module (Snapshot refs, stable locators, heal & 0-token replay)
@@ -166,7 +165,6 @@ bon-login/
         ├── profile_list.rs    # Bảng Profile/Trash ảo hóa 120fps & Detail Drawer (0 disk I/O lúc render)
         ├── profile_modal.rs   # Màn hình Tạo / Sửa Profile (Overview, Fingerprint, Proxy, Cookies, Bookmarks)
         ├── workspace_views.rs # Các màn hình Quản lý Proxies, Extensions & Groups
-        ├── live_view.rs       # Màn hình Live: mỗi profile là một ô trong cùng cửa sổ, nhận chuột/phím/IME
         ├── flow_builder.rs    # Flow Builder kéo thả (palette khối, sắp xếp, sửa tham số, chạy + highlight bước)
         └── popup_modals.rs    # Các hộp thoại Popup đóng gói trạng thái riêng (Clone, EditProxy, Flows...)
 ```

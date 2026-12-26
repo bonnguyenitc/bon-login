@@ -10,7 +10,6 @@ mod geoip;
 mod human;
 mod kernel;
 mod launcher;
-mod live;
 mod mcp;
 mod models;
 mod platform;
@@ -35,7 +34,7 @@ use crate::ui::{
     ArrangeWindowsAction, BonLoginApp, CloseWindowOrModal, CopyAgentCliSelectedAction,
     DeleteSelectedAction, FocusSearchAction, LaunchOrStopSelectedAction, MinimizeWindow,
     NewProfileAction, OpenFlowsAction, QuickAddAction, QuitApp, RefreshWorkspaceAction,
-    StopAllProfilesAction, SwitchToExtensionsAction, SwitchToLiveAction, SwitchToProfilesAction, SwitchToProxiesAction,
+    StopAllProfilesAction, SwitchToExtensionsAction, SwitchToProfilesAction, SwitchToProxiesAction,
     ToggleDetailDrawerAction, WorkspaceView, ZoomWindow,
 };
 fn main() {
@@ -64,7 +63,7 @@ fn main() {
     let db = Database::open_default().expect("Failed to open bonlogin.sqlite3");
 
     crate::schedule::spawn_runner(db.root_dir().to_path_buf());
-    let supervisor = RuntimeSupervisor::new_in(db.root_dir()).docked();
+    let supervisor = RuntimeSupervisor::new_in(db.root_dir());
     let cleanup_supervisor = supervisor.clone();
     let app = gpui_kit::application().with_assets(Assets);
 
@@ -108,7 +107,6 @@ fn main() {
             KeyBinding::new(concat!(shortcut_modifier!(), "-1"), SwitchToProfilesAction, None),
             KeyBinding::new(concat!(shortcut_modifier!(), "-2"), SwitchToProxiesAction, None),
             KeyBinding::new(concat!(shortcut_modifier!(), "-3"), SwitchToExtensionsAction, None),
-            KeyBinding::new(concat!(shortcut_modifier!(), "-4"), SwitchToLiveAction, None),
             KeyBinding::new(concat!(shortcut_modifier!(), "-l"), LaunchOrStopSelectedAction, None),
             KeyBinding::new(concat!(shortcut_modifier!(), "-shift-c"), CopyAgentCliSelectedAction, None),
             KeyBinding::new(concat!(shortcut_modifier!(), "-backspace"), DeleteSelectedAction, None),
@@ -149,7 +147,6 @@ fn main() {
                 MenuItem::action("Profiles", SwitchToProfilesAction),
                 MenuItem::action("Proxies", SwitchToProxiesAction),
                 MenuItem::action("Extensions", SwitchToExtensionsAction),
-                MenuItem::action("Live", SwitchToLiveAction),
                 MenuItem::separator(),
                 MenuItem::action("Agent Flows…", OpenFlowsAction),
                 MenuItem::action("Toggle Inspector Drawer", ToggleDetailDrawerAction),
@@ -313,16 +310,6 @@ fn main() {
                 app_entity.update(cx, |app, cx| {
                     app.popup_modal = None;
                     app.active_view = WorkspaceView::Extensions;
-                    cx.notify();
-                });
-            }
-        });
-        cx.on_action({
-            let app_entity = app_entity.clone();
-            move |_: &SwitchToLiveAction, cx| {
-                app_entity.update(cx, |app, cx| {
-                    app.popup_modal = None;
-                    app.active_view = WorkspaceView::Live;
                     cx.notify();
                 });
             }

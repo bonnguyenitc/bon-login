@@ -1638,9 +1638,6 @@ pub struct RuntimeInfo {
     pub cdp_port: u16,
     pub ws_url: String,
     pub local_proxy_port: Option<u16>,
-    /// Real window hidden, shown only in the Live view. Read from the `bon_docked` marker, never stored.
-    #[serde(skip)]
-    pub docked: bool,
 }
 
 impl RuntimeInfo {

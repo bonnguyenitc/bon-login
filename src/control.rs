@@ -350,7 +350,6 @@ fn profile_summary_json_in(root_dir: &Path, p: &Profile) -> serde_json::Value {
         "running": live.is_some(),
         "pid": live.as_ref().map(|r| r.pid),
         "cdp_port": live.as_ref().map(|r| r.cdp_port),
-        "docked": live.as_ref().is_some_and(|r| r.docked),
         "ws_url": live.as_ref().map(|r| r.ws_url.clone()),
         "download_dir": root_dir.join("downloads").join(format!("bon_{sid}")),
         "cli": format!("agent-browser --session {session} snapshot -i -c"),
@@ -645,12 +644,11 @@ fn print_cli_help() {
          BROWSER & AGENT CONTROL:\n  \
            bon-login                                                     Open GPUI Desktop App\n  \
            bon-login list [--group <g>] [--search <q>]                   List profiles & live CDP/Agent status (JSON)\n  \
-           bon-login launch <id|name|--group <g>|--all> [--pin-tab <t>] [--url <u>] [--docked] Launch profile(s) & connect agent-browser\n  \
+           bon-login launch <id|name|--group <g>|--all> [--pin-tab <t>] [--url <u>] Launch profile(s) & connect agent-browser\n  \
            bon-login stop <id|name|--group <g>|--all>                    Stop running profile(s) & flush cookies\n  \
            bon-login sync <id|name>                                      Sync OAuth popups & extension windows into tabs\n  \
            bon-login arrange [--size <W,H>] [--display <1..N>]           Tile all running browser windows into a screen grid\n  \
-           bon-login focus <id|name>                                     Show a running browser window in front (also un-docks it)\n  \
-           bon-login dock <id|name|--group <g>|--all>                    Hide the real window(s); watch them in the app's Live view\n  \
+           bon-login focus <id|name>                                     Show a running browser window in front\n  \
            bon-login type <id|name> <text...>                            Human-type text into focused input via CDP (bypass paste block)\n  \
            bon-login totp <id|name> [--type]                             Generate 6-digit 2FA code (and optionally type into browser)\n  \
            bon-login screenshot <id|name> [--out <file>]                 Capture PNG screenshot of running profile via CDP\n  \
@@ -845,23 +843,6 @@ pub fn try_run_cli() -> Option<Result<()>> {
                 );
                 Ok(())
             }
-            "dock" => {
-                let db = crate::db::Database::open_default()?;
-                let (targets, _) = select_profiles_by_target(&db.list_profiles()?, &args[1..])
-                    .map_err(|_| anyhow!("Usage: bon-login dock <short_id|name|--group <g>|--all>"))?;
-                let mut docked = Vec::new();
-                for p in &targets {
-                    if let Some(rt) = db.probe_live_runtime(&p.id) {
-                        dock_browser_in(db.root_dir(), &p.id, &rt)?;
-                        docked.push(p.short_id());
-                    }
-                }
-                if docked.is_empty() {
-                    bail!("No matching profile is running");
-                }
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "docked": docked}))?);
-                Ok(())
-            }
             "arrange" | "tile" => run_arrange_cli(&args[1..]),
             "type" | "human-type" => run_type_cli(&args[1..]),
             "totp" | "2fa" => run_totp_cli(&args[1..]),
@@ -930,9 +911,8 @@ fn run_launch_cli(args: &[String]) -> Result<()> {
     let db = crate::db::Database::open_default()?;
     let profiles = db.list_profiles()?;
     let (targets, consumed) = select_profiles_by_target(&profiles, args).map_err(|_| {
-        anyhow!("Usage: bon-login launch <short_id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>] [--docked]")
+        anyhow!("Usage: bon-login launch <short_id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>]")
     })?;
-    let docked = args.iter().any(|a| a == "--docked");
     let mut pin_tab: Option<String> = None;
     let mut open_url: Option<String> = None;
     let mut idx = consumed;
@@ -953,9 +933,6 @@ fn run_launch_cli(args: &[String]) -> Result<()> {
     for profile in targets {
         let short_id = profile.short_id();
         let info = ensure_profile_launched_via_supervisor(&db, &profile)?;
-        if docked {
-            dock_browser_in(db.root_dir(), &profile.id, &info)?;
-        }
         let session = attach_launched_session_in(
             db.root_dir(),
             &short_id,
@@ -3634,22 +3611,16 @@ impl ControlEngine {
                                 .to_string(),
                         )
                     }
-                    "dock" | "focus" => {
+                    "focus" => {
                         let Some(rt) = self.supervisor.live_info(&profile.id) else {
                             return (409, serde_json::json!({"ok": false, "error": "Profile is not running"}).to_string());
                         };
                         let root = self.supervisor.root_dir().to_path_buf();
-                        let (pid, sid, dock) = (profile.id.clone(), profile.short_id(), action == "dock");
+                        let (pid, sid) = (profile.id.clone(), profile.short_id());
                         Self::run_blocking_json(
                             500,
-                            move || {
-                                if dock {
-                                    dock_browser_in(&root, &pid, &rt)
-                                } else {
-                                    cdp_focus_window_in(&root, &pid, rt.pid, rt.cdp_port, &rt.ws_url)
-                                }
-                            },
-                            move |()| serde_json::json!({"ok": true, "short_id": sid, "docked": dock}),
+                            move || cdp_focus_window_in(&root, &pid, rt.pid, rt.cdp_port, &rt.ws_url),
+                            move |()| serde_json::json!({"ok": true, "short_id": sid, "focused": true}),
                         )
                         .await
                     }
@@ -4003,7 +3974,6 @@ pub const CONTROL_HTTP_ENDPOINTS: &[&str] = &[
     "GET /proxies/free",
     "POST /profiles/:id/launch",
     "POST /profiles/:id/stop",
-    "POST /profiles/:id/dock",
     "POST /profiles/:id/focus",
     "POST /profiles/:id/rotate-proxy",
     "POST /profiles/:id/clean-cache",
@@ -4726,7 +4696,6 @@ mod tests {
             cdp_port,
             ws_url: format!("ws://127.0.0.1:{cdp_port}/devtools/browser/live"),
             local_proxy_port: None,
-            docked: false,
         };
         let pdir = db_arc.lock().unwrap().profile_user_data_dir(&p.id).unwrap();
         std::fs::write(

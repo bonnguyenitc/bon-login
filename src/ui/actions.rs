@@ -3364,27 +3364,6 @@ impl BonLoginApp {
         .detach();
     }
 
-    /// Hides the real window; the browser goes on in the Live view.
-    pub fn dock_profile_browser(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        let Some(ProfileStatus::Running(info)) = self.statuses.get(profile_id).cloned() else {
-            return;
-        };
-        let id = profile_id.to_string();
-        let root_dir = self.workspace_root.clone();
-        let task = self.tokio_handle.spawn_blocking(move || crate::launcher::dock_browser_in(&root_dir, &id, &info));
-        cx.spawn(async move |this, cx| {
-            let res = task.await.unwrap_or_else(|e| Err(anyhow::anyhow!("Join error: {e}")));
-            // The button follows the next status poll.
-            if let Err(e) = res {
-                let _ = this.update(cx, |app, cx| {
-                    app.banner_message = Some(format!("Hide window failed: {e}"));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
     pub fn open_quick_meta_modal(
         &mut self,
         profile_id: Option<String>,
@@ -5007,10 +4986,6 @@ impl BonLoginApp {
                         app.reload_profiles();
                         app.statuses
                             .insert(pid.clone(), ProfileStatus::Running(info.clone()));
-                        // A docked browser has no window of its own, so show where it opened.
-                        if info.docked && app.active_view == WorkspaceView::Profiles && app.popup_modal.is_none() {
-                            app.active_view = WorkspaceView::Live;
-                        }
                         app.banner_message = Some(format!(
                             "Launched PID {} • Agent session: bon_{short_id} (port {})",
                             info.pid, info.cdp_port

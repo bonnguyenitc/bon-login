@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn every_sf_symbol_in_the_ui_has_a_stand_in() {
         for src in [
-            include_str!("actions.rs"), include_str!("flow_builder.rs"), include_str!("live_view.rs"), include_str!("mod.rs"),
+            include_str!("actions.rs"), include_str!("flow_builder.rs"), include_str!("mod.rs"),
             include_str!("popup_modals.rs"), include_str!("profile_list.rs"), include_str!("profile_modal.rs"),
             include_str!("render_layout.rs"), include_str!("theme.rs"), include_str!("workspace_views.rs"),
         ] {

@@ -77,7 +77,6 @@ Checked against public changelogs and docs in December 2026. Donut Browser and C
 - **Cookie Robot (Auto Warm-up):** Automatically visits preset or custom URLs (Google, YouTube, Reddit, Amazon, etc.), scrolls naturally with human dwell times, and saves accumulated cookies.
 - **Built-in 2FA TOTP Authenticator:** Generates live 6-digit RFC 6238 TOTP codes (`Base32` or `otpauth://`) with countdown timers; 1-click copies and human-types the code (`cdp_type_as_human`) into the focused browser input—or broadcasts 2FA across all running browsers at once.
 - **Bookmarks Bar Manager:** Manage per-profile Bookmarks Bar items from the UI (`Overview`, `Bookmarks` tab, `Quick Meta`, or `Detail` drawer). Clicking a bookmark chip on a running profile navigates the active tab immediately.
-- **Live View (one window for every running browser):** Profiles launched from the app open as live tiles inside BonLogin instead of separate windows. Each profile is still its own Chromium process with its own user-data-dir, proxy tunnel and fingerprint; only its real window is hidden. Click, scroll, drag and type (Vietnamese Telex and other input methods included) go to the tile you are in. **Expand** shows one profile at full size with tabs and an address bar. No `Runtime.enable` or `Emulation.*`.
 - **Window Tile & Grid Arranger (`Browser.setWindowBounds`):** Tile all or selected running browsers across any connected macOS display (`Auto Fit`, `2×1`, `2×2`, `3×2`, `4×2`, or custom `W,H`) using pure Browser-domain CDP—zero `Emulation.*` viewport leaks.
 - **Clipboard Sync & Human Typing (`Input.dispatchKeyEvent`):** Bypass paste-blocking forms by typing clipboard text character-by-character into one or all running browsers simultaneously.
 - **Backups, CSV Bulk I/O, Disk Cache Cleaner & Trash Bin:**
@@ -199,11 +198,6 @@ The package holds two copies of one program: `BonLogin.exe` is the desktop app, 
 - **`🖥️ Arrange (N)`:** Opens the **Window Tile & Grid Arranger** modal to tile all (or checked) running browsers across any monitor (`Auto Fit`, `2×1`, `2×2`, `3×2`, `4×2`, or custom `Width,Height`).
 - **`⚡ Quick add`:** Batch-create up to 50 profiles at once with custom name prefixes, OS (`Windows 11` / `Mac OS` / `Linux`), browser brand (`Chrome` / `Edge`), group assignment, and round-robin proxy selection.
 
-- **`Live` (sidebar, `⌘4`):** The Live view. Launching a profile from the Profiles table opens it here.
-  - **`Expand`** resizes the page to fill the view, so text is sharp and native dropdowns, right-click menus and file dialogs open in place. In the grid those native menus open near the tile's top-left corner instead.
-  - **`Show window`** brings back the real browser window, for extension popups and permission prompts. **`Hide window`** returns it to the Live view. `Arrange` and Focus also bring real windows back.
-  - In a tile: `⌘T` new tab, `⌘W` close tab, `⌘R` reload, `⌘[` / `⌘]` back/forward, `⌘L` address bar (expanded).
-
 ### 2. Profiles Workspace (`Local` | `Groups` | `Trash`)
 - **Toolbar Actions:** Search by name/ID/IP/tag/note/seed, **`🧹 Clean Cache`**, **`📊 Import CSV`**, **`📤 Export CSV`**, **`📥 Import JSON`**, and **`📥 Import .zip`**.
 - **Batch Action Bar** (appears when 1+ profiles are checked):
@@ -236,7 +230,7 @@ The `bon-login` binary is a dual-mode executable: running `bon-login` with no ar
 bon-login list [--group <group>] [--search <query>]
 
 # Launch profile(s) with fail-closed GeoIP check & auto-connect agent-browser
-bon-login launch <id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>] [--docked]
+bon-login launch <id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>]
 
 # Gracefully stop running profile(s) and flush SQLite cookies to disk
 bon-login stop <id|name|--group <g>|--all>
@@ -247,11 +241,8 @@ bon-login sync <id|name>
 # Tile all running browser windows into a non-overlapping screen grid
 bon-login arrange [--size <W,H>]
 
-# Bring a running profile's browser window to the front (also un-docks it)
+# Bring a running profile's browser window to the front
 bon-login focus <id|name>
-
-# Hide the real browser window(s); they keep running and show in the app's Live view
-bon-login dock <id|name|--group <g>|--all>
 
 # Human-type text character-by-character via CDP Input.dispatchKeyEvent
 bon-login type <id|name> <text...>
@@ -476,8 +467,7 @@ Toggle **`🔌 Local API`** in the top header bar or run `bon-login serve [--por
 | `GET /proxies/free` | Discover and live-check up to 30 free public proxies |
 | `POST /profiles/<id\|name>/launch` | Launch profile via supervisor and return `{pid, cdp_port, ws_url}` |
 | `POST /profiles/<id\|name>/stop` | Gracefully stop running profile and flush cookies |
-| `POST /profiles/<id\|name>/dock` | Hide the real browser window (shown in the Live view) |
-| `POST /profiles/<id\|name>/focus` | Show the real browser window in front |
+| `POST /profiles/<id\|name>/focus` | Bring the browser window to the front |
 | `POST /profiles/<id\|name>/rotate-proxy` | Trigger proxy IP rotation webhook and return new `GeoInfo` |
 | `POST /profiles/<id\|name>/clean-cache` | Clean Chromium disk cache for a stopped profile |
 | `POST /profiles/<id\|name>/type` | Human-type raw request body into the active browser input |

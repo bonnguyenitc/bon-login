@@ -73,21 +73,15 @@ fn unix_send_signal(pid: u32, sig: i32) {
 }
 
 /// Checks whether a profile currently has a live Chromium instance with an open window.
-/// Present while the browser window is hidden. The injected dylib keeps it on macOS, BonLogin on Windows.
-fn docked_marker_in(root_dir: &Path, profile_id: &str) -> PathBuf {
-    root_dir.join("profiles").join(profile_id).join("bon_docked")
-}
-
 pub fn probe_live_runtime_in(root_dir: &Path, profile_id: &str) -> Option<RuntimeInfo> {
     let mut rt_path = runtime_file_path_in(root_dir, profile_id);
 
     let Ok(raw) = std::fs::read_to_string(&rt_path) else {
         return None;
     };
-    let Ok(mut info) = serde_json::from_str::<RuntimeInfo>(&raw) else {
+    let Ok(info) = serde_json::from_str::<RuntimeInfo>(&raw) else {
         return None;
     };
-    info.docked = docked_marker_in(root_dir, profile_id).exists();
 
     let pid_alive = rt_path
         .parent()
@@ -257,7 +251,6 @@ pub fn stop_external_runtime_in(root_dir: &Path, profile_id: &str, short_id: &st
                     cdp_port,
                     ws_url,
                     local_proxy_port: None,
-                    docked: false,
                 })
         });
     let had_files = rt_path.is_file() || active_port_path.is_file();
@@ -842,7 +835,6 @@ type InFlightLaunchMap = std::collections::HashMap<String, InFlightEntry>;
 #[derive(Clone)]
 pub struct RuntimeSupervisor {
     root_dir: PathBuf,
-    docked: bool,
     kernel_override: Option<PathBuf>,
     processes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, RunningProcess>>>,
     in_flight: std::sync::Arc<std::sync::Mutex<InFlightLaunchMap>>,
@@ -862,7 +854,6 @@ impl RuntimeSupervisor {
     pub fn new_in(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
-            docked: false,
             kernel_override: None,
             processes: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -881,12 +872,6 @@ impl RuntimeSupervisor {
 
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
-    }
-
-    /// Launches open inside the Live view: the real browser window stays hidden.
-    pub fn docked(mut self) -> Self {
-        self.docked = true;
-        self
     }
 
     pub fn record_post_launch_db(
@@ -942,9 +927,7 @@ impl RuntimeSupervisor {
         if let Ok(map) = self.processes.lock()
             && let Some(p) = map.get(profile_id)
         {
-            let mut info = p.info.clone();
-            info.docked = docked_marker_in(&self.root_dir, profile_id).exists();
-            return Some(info);
+            return Some(p.info.clone());
         }
         probe_live_runtime_in(&self.root_dir, profile_id)
     }
@@ -1032,7 +1015,6 @@ impl RuntimeSupervisor {
             &self.root_dir,
             profile,
             self.kernel_override.as_deref(),
-            self.docked,
         )
         .await
         {
@@ -1108,7 +1090,6 @@ impl RuntimeSupervisor {
         });
     }
 
-    /// Also reports an owned browser as live when its window was hidden or shown since the last call.
     pub fn reconcile_live(
         &self,
         candidate_ids: &[String],
@@ -1122,11 +1103,6 @@ impl RuntimeSupervisor {
                 .filter_map(|(id, proc)| {
                     if proc.is_alive() {
                         in_proc_ids.insert(id.clone());
-                        let docked = docked_marker_in(&self.root_dir, id).exists();
-                        if proc.info.docked != docked {
-                            proc.info.docked = docked;
-                            live.insert(id.clone(), proc.info.clone());
-                        }
                         None
                     } else {
                         Some(id.clone())
@@ -1159,7 +1135,7 @@ pub async fn launch_profile_in(
     root_dir: &Path,
     profile: &Profile,
 ) -> Result<(RunningProcess, Option<GeoInfo>)> {
-    launch_profile_with_kernel_in(root_dir, profile, None, false).await
+    launch_profile_with_kernel_in(root_dir, profile, None).await
 }
 
 fn acquire_profile_launch_lock_in(root_dir: &Path, profile_id: &str) -> Result<std::fs::File> {
@@ -1178,7 +1154,6 @@ pub(crate) async fn launch_profile_with_kernel_in(
     root_dir: &Path,
     profile: &Profile,
     kernel_override: Option<&Path>,
-    docked: bool,
 ) -> Result<(RunningProcess, Option<GeoInfo>)> {
     let (kernel_path, engine, kernel_label) = match kernel_override {
         Some(p) => (p.to_path_buf(), KernelEngine::Adryfish, None),
@@ -1275,7 +1250,6 @@ pub(crate) async fn launch_profile_with_kernel_in(
     let _ = std::fs::remove_file(&active_port_file);
     let _ = std::fs::remove_file(runtime_file_path_in(root_dir, &profile.id));
     let _ = std::fs::remove_file(launch_error_file_path_in(root_dir, &profile.id));
-    let _ = std::fs::remove_file(docked_marker_in(root_dir, &profile.id));
     cleanup_stale_singleton_locks(&user_data_dir);
     // Unless the profile asks for its last tabs, drop the saved session so only startup URLs open.
     if !profile.restore_tabs {
@@ -1325,9 +1299,6 @@ pub(crate) async fn launch_profile_with_kernel_in(
     #[cfg(target_os = "macos")]
     if let Some(ref dylib) = winbounds_dylib {
         cmd.env("DYLD_INSERT_LIBRARIES", dylib);
-        if docked {
-            cmd.env("BONLOGIN_DOCKED", "1");
-        }
     }
     let mut child_guard = match cmd.spawn()
     {
@@ -1392,7 +1363,6 @@ pub(crate) async fn launch_profile_with_kernel_in(
         cdp_port: cdp_guard.local_port(),
         ws_url: ws_url.clone(),
         local_proxy_port,
-        docked: false,
     };
     let mut saw_window = false;
     for i in 0..135 {
@@ -1403,13 +1373,6 @@ pub(crate) async fn launch_profile_with_kernel_in(
         let poll_ms = if i < 25 { 10 } else { 25 };
         tokio::time::sleep(Duration::from_millis(poll_ms)).await;
     }
-    // macOS starts hidden through the dylib above; Windows can only hide a window that exists.
-    #[cfg(windows)]
-    if docked {
-        let _ = dock_browser_in(root_dir, &profile.id, &info);
-    }
-    let docked = docked_marker_in(root_dir, &profile.id).exists();
-    let info = RuntimeInfo { docked, ..info };
     let short_id = profile.short_id();
     clear_flow_session_cache_in(root_dir, &short_id);
     let prelaunch_cookies = read_prelaunch_cookies_in(root_dir, &short_id);
@@ -1812,7 +1775,7 @@ fn browser_ws_id(ws_url: &str) -> &str {
     ws_url.rsplit('/').next().unwrap_or_default()
 }
 
-/// Moves (when `width` > 0) and shows the real window, also when it was docked.
+/// Moves (when `width` > 0) and shows the browser window.
 #[cfg(target_os = "macos")]
 pub(crate) fn macos_post_winbounds_notification(
     ws_url: &str,
@@ -1827,33 +1790,6 @@ pub(crate) fn macos_post_winbounds_notification(
         "com.bonlogin.winbounds",
         &format!("{id},{left},{top},{width},{height},{}", i32::from(raise)),
     );
-}
-
-/// Hides the real browser window; it keeps rendering for the Live view. `cdp_focus_window_in` shows it again.
-pub fn dock_browser_in(root_dir: &Path, profile_id: &str, info: &RuntimeInfo) -> Result<()> {
-    let marker = docked_marker_in(root_dir, profile_id);
-    #[cfg(windows)]
-    {
-        crate::platform::win::set_windows_hidden(info.pid, true);
-        std::fs::write(&marker, "")?;
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_post_notification("com.bonlogin.dock", browser_ws_id(&info.ws_url));
-        for _ in 0..40 {
-            if marker.exists() {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        bail!("The browser did not hide its window. Relaunch the profile and try again")
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (marker, info);
-        bail!("Hiding the browser window is not supported on this system")
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2131,11 +2067,6 @@ impl CdpClient {
         bail!("Timed out waiting for CDP response id={expected_id}")
     }
 
-    /// A second handle on the socket, for a caller that writes while another thread reads.
-    pub(crate) fn stream_clone(&self) -> std::io::Result<std::net::TcpStream> {
-        self.stream.try_clone()
-    }
-
     fn fill(&mut self, len: usize) -> Result<()> {
         use std::io::Read;
         let mut chunk = [0u8; 16 * 1024];
@@ -2386,8 +2317,6 @@ pub fn cdp_focus_window_in(
         };
         #[cfg(windows)]
         if let Some(p) = effective_pid {
-            crate::platform::win::set_windows_hidden(p, false);
-            let _ = std::fs::remove_file(docked_marker_in(root_dir, profile_id));
             crate::platform::win::raise_windows(p);
         }
         #[cfg(target_os = "macos")]
@@ -4203,7 +4132,7 @@ mod tests {
         let kernel = tmp.join("not-a-kernel");
         std::fs::write(&kernel, b"nope").unwrap();
 
-        let err = match launch_profile_with_kernel_in(&tmp, &profile, Some(&kernel), false).await {
+        let err = match launch_profile_with_kernel_in(&tmp, &profile, Some(&kernel)).await {
             Ok(_) => panic!("dead proxy must not launch"),
             Err(err) => err,
         };
@@ -4447,7 +4376,6 @@ mod tests {
             cdp_port: 55111,
             ws_url: "ws://127.0.0.1:55111/devtools/browser/abc".to_string(),
             local_proxy_port: None,
-            docked: false,
         };
         assert_eq!(
             info.pinned_tab_cli("76a2aa96", "worker 1"),
@@ -4591,7 +4519,6 @@ mod tests {
                 cdp_port: 1,
                 ws_url: "ws://127.0.0.1:1/devtools/browser/x".into(),
                 local_proxy_port: None,
-                docked: false,
             })
             .unwrap(),
         )
@@ -5360,7 +5287,6 @@ mod tests {
             cdp_port: port,
             ws_url: format!("ws://127.0.0.1:{port}/devtools/browser/sup"),
             local_proxy_port: None,
-            docked: false,
         };
         std::fs::write(
             runtime_file_path_in(sup.root_dir(), &prof.id),
@@ -5474,7 +5400,7 @@ mod tests {
             "",
         ));
         assert_eq!(code_rot_502, 502);
-        assert_eq!(crate::control::CONTROL_HTTP_ENDPOINTS.len(), 21);
+        assert_eq!(crate::control::CONTROL_HTTP_ENDPOINTS.len(), 20);
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"GET /flows"));
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"POST /profiles/:id/totp"));
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"POST /profiles/:id/screenshot"));
@@ -5520,7 +5446,6 @@ mod tests {
             cdp_port: closed_port,
             ws_url: format!("ws://127.0.0.1:{closed_port}/devtools/browser/test"),
             local_proxy_port: None,
-            docked: false,
         })
         .unwrap();
         for p in [&p1, &p2] {
@@ -5655,7 +5580,6 @@ mod tests {
             cdp_port: closed_port,
             ws_url: format!("ws://127.0.0.1:{closed_port}/devtools/browser/c2"),
             local_proxy_port: None,
-            docked: false,
         };
         let pdir = ws.profile_user_data_dir(&p.id).unwrap();
         std::fs::write(
@@ -6283,7 +6207,6 @@ mod tests {
                 cdp_port: closed_p,
                 ws_url: format!("ws://127.0.0.1:{closed_p}/devtools/browser/ext"),
                 local_proxy_port: None,
-                docked: false,
             })
             .unwrap(),
         )
