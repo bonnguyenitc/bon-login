@@ -8,6 +8,7 @@ mod extensions;
 mod flows;
 mod geoip;
 mod human;
+mod import;
 mod kernel;
 mod launcher;
 mod mcp;
@@ -16,6 +17,7 @@ mod platform;
 mod proxy_tunnel;
 mod schedule;
 mod ui;
+mod vault;
 
 /// Cmd on macOS, Ctrl elsewhere.
 #[cfg(target_os = "macos")]

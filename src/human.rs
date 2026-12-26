@@ -232,6 +232,24 @@ fn gauss(rng: &mut StdRng) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
+/// Curved move from `from` to `to`, then a press and release there.
+pub fn click_steps(seed: u32, session: u64, from: (i32, i32), to: (i32, i32), vw: i32, vh: i32) -> Vec<HumanStep> {
+    let mut rng = rng_for(seed, session, 27);
+    let mut steps = mouse_path(&mut rng, from.0, from.1, to.0, to.1, vw, vh);
+    steps.push(HumanStep::SleepMs(rng.random_range(40..=160)));
+    for kind in ["mousePressed", "mouseReleased"] {
+        steps.push(HumanStep::Call {
+            method: "Input.dispatchMouseEvent",
+            params: serde_json::json!({
+                "type": kind, "x": to.0, "y": to.1, "button": "left", "clickCount": 1,
+                "buttons": i32::from(kind == "mousePressed"),
+            }),
+        });
+        steps.push(HumanStep::SleepMs(rng.random_range(55..=140)));
+    }
+    steps
+}
+
 fn mouse_path(
     rng: &mut StdRng,
     x0: i32,

@@ -803,6 +803,13 @@ impl Database {
                 attention_seconds INTEGER NOT NULL,
                 sessions INTEGER NOT NULL,
                 PRIMARY KEY (profile_id, day)
+            );
+            CREATE TABLE IF NOT EXISTS profile_accounts (
+                profile_id TEXT NOT NULL,
+                site TEXT NOT NULL,
+                username TEXT NOT NULL,
+                secret TEXT NOT NULL,
+                PRIMARY KEY (profile_id, site, username)
             );",
         )?;
         Ok(())
@@ -1371,6 +1378,7 @@ impl Database {
     }
 
     pub fn delete_profile(&self, profile_id: &str) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM profile_accounts WHERE profile_id = ?1", params![profile_id])?;
         let mut stmt = self
             .conn
             .prepare_cached("DELETE FROM profiles WHERE id = ?1")?;
@@ -1478,62 +1486,103 @@ impl Database {
         Ok((path, csv))
     }
 
-    /// Imports profiles from CSV or TSV text (`name,group,os,brand,proxy,totp_secret,tags,startup_url,notes`).
-    pub fn import_profiles_csv(&self, raw_csv: &str) -> anyhow::Result<usize> {
-        let mut rows_to_insert = Vec::new();
-        let non_empty: Vec<&str> = raw_csv.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        let delim = if non_empty.first().is_some_and(|l| l.contains('\t')) {
-            '\t'
-        } else {
-            ','
-        };
-        for (idx, raw_line) in non_empty.into_iter().enumerate() {
-            let cols = crate::flows::split_csv_line(raw_line, delim);
-            let first = cols.first().map(String::as_str).unwrap_or("");
-            if idx == 0 && first.eq_ignore_ascii_case("name") {
+    /// Imports profiles from table rows (see `import::read_table`). One bad row imports nothing.
+    pub fn import_profiles_table(&self, rows: Vec<Vec<String>>) -> anyhow::Result<crate::import::ImportReport> {
+        let (rows, ignored_columns) = crate::import::map_rows(rows);
+        let mut report = crate::import::ImportReport { ignored_columns, ..Default::default() };
+        let mut parsed = Vec::with_capacity(rows.len());
+        for (row, f) in rows {
+            let get = |key: &str| f.get(key).map(String::as_str);
+            let Some(name) = get("name").or_else(|| get("fallback_name")) else {
                 continue;
+            };
+            let os = match (get("os"), get("ua").unwrap_or("")) {
+                (Some(os), _) => PlatformType::from_str_lossy(os),
+                (None, ua) if ua.contains("Windows NT") => PlatformType::Windows,
+                (None, ua) if ua.contains("X11; Linux") => PlatformType::Linux,
+                _ => PlatformType::MacOS,
+            };
+            let mut p = Profile::new_default(name, os);
+            if let Some(g) = get("group") {
+                p.group_tag = g.to_string();
             }
-            if first.is_empty() {
-                continue;
-            }
-            let os = cols
-                .get(2)
-                .filter(|s| !s.is_empty())
-                .map(|s| PlatformType::from_str_lossy(s))
-                .unwrap_or(PlatformType::MacOS);
-            let mut p = Profile::new_default(first, os);
-            if let Some(g) = cols.get(1).filter(|s| !s.is_empty()) {
-                p.group_tag = g.clone();
-            }
-            if let Some(b) = cols.get(3).filter(|s| !s.is_empty()) {
-                p.brand = BrowserBrand::from_str_lossy(b);
-                p.brand_version = p.brand.version_for_seed(p.seed).to_string();
+            if let Some(b) = get("brand") {
+                p.set_brand(BrowserBrand::from_str_lossy(b));
             }
             // A bad proxy must fail the import: importing it as "no proxy" would launch on the real IP.
-            if let Some(px) = cols.get(4).filter(|s| !s.is_empty()) {
-                p.proxy = ProxyConfig::parse_flexible(px)
-                    .with_context(|| format!("CSV row {}: invalid proxy '{px}'", idx + 1))?;
+            p.proxy = Self::proxy_from_row(&f).with_context(|| format!("CSV row {row}: invalid proxy"))?;
+            if let Some(totp) = get("totp") {
+                p.totp_secret = totp.to_string();
             }
-            if let Some(totp) = cols.get(5).filter(|s| !s.is_empty()) {
-                p.totp_secret = totp.clone();
+            if let Some(tags) = get("tags") {
+                p.tags = Profile::parse_tags_csv(tags);
             }
-            if let Some(tags_raw) = cols.get(6).filter(|s| !s.is_empty()) {
-                p.tags = Profile::parse_tags_csv(tags_raw);
+            if let Some(url) = get("url") {
+                p.startup_url = url.to_string();
             }
-            if let Some(url) = cols.get(7).filter(|s| !s.is_empty()) {
-                p.startup_url = url.clone();
+            if let Some(note) = get("notes") {
+                p.notes = note.to_string();
             }
-            if let Some(note) = cols.get(8).filter(|s| !s.is_empty()) {
-                p.notes = note.clone();
+            if let Some(raw) = get("cookies") {
+                crate::cookies::parse_and_normalize_cookies(raw, Some(&p.startup_url))
+                    .with_context(|| format!("CSV row {row}: invalid cookies"))?;
             }
-            rows_to_insert.push(p);
+            parsed.push((p, f));
         }
         self.with_transaction(|db| {
-            for p in &rows_to_insert {
+            for (p, f) in &parsed {
                 db.upsert_profile(p)?;
+                if let (Some(user), Some(pass)) = (f.get("username"), f.get("password")) {
+                    // `platform` is a site in AdsPower exports but can be a bare label elsewhere.
+                    let site = [f.get("site"), f.get("url")]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|s| crate::vault::normalize_site(s.split([',', ' ']).next().unwrap_or(s)).ok());
+                    match site {
+                        Some(site) => {
+                            db.save_account(&p.id, &site, user, pass)?;
+                            report.saved_logins += 1;
+                        }
+                        None => report.logins_without_site += 1,
+                    }
+                }
+                if let Some(raw) = f.get("cookies") {
+                    db.save_prelaunch_cookies(&p.short_id(), raw)?;
+                    report.with_cookies += 1;
+                }
+                report.ids.push(p.id.clone());
             }
-            Ok(rows_to_insert.len())
-        })
+            Ok(())
+        })?;
+        report.imported = report.ids.len();
+        Ok(report)
+    }
+
+    fn proxy_from_row(f: &crate::import::Fields) -> anyhow::Result<Option<ProxyConfig>> {
+        let get = |key: &str| f.get(key).map(String::as_str).filter(|v| !v.is_empty());
+        let kind = get("proxy_type").unwrap_or("").to_ascii_lowercase();
+        if matches!(kind.as_str(), "noproxy" | "no_proxy" | "none" | "direct" | "直连") {
+            return Ok(None);
+        }
+        let protocol = if kind.contains("socks") { ProxyProtocol::Socks5 } else { ProxyProtocol::Http };
+        if let Some(raw) = get("proxy") {
+            return ProxyConfig::parse_with_default_protocol(raw, protocol).with_context(|| format!("'{raw}'"));
+        }
+        if let Some(host) = get("proxy_host") {
+            let port = get("proxy_port").context("the proxy port is missing")?;
+            return Ok(Some(ProxyConfig {
+                protocol,
+                host: host.to_string(),
+                port: port.parse().with_context(|| format!("port '{port}'"))?,
+                username: get("proxy_user").map(str::to_string),
+                password: get("proxy_pass").map(str::to_string),
+                change_ip_url: None,
+            }));
+        }
+        if let Some(id) = get("proxy_id").filter(|id| *id != "0") {
+            anyhow::bail!("the table only has the other app's proxy number '{id}', not its address");
+        }
+        Ok(None)
     }
 
     // -----------------------------------------------------------------------
@@ -2172,11 +2221,12 @@ mod tests {
         let _ = std::fs::remove_file(&csv_path);
         assert!(csv_txt.starts_with("name,group,os,brand,proxy,totp_secret,tags,startup_url,notes"));
         let imported_csv = db
-            .import_profiles_csv(
+            .import_profiles_table(crate::import::parse_text(
                 "name,group,os,brand,proxy,totp_secret,tags,startup_url,notes\n\
                  \"Seller, 01\",TikTok,windows,edge,socks5:1.2.3.4:1080:u:p|http://rot.local,JBSWY3DPEHPK3PXP,\"Live,VIP\",https://tiktok.com,Main shop",
-            )
-            .unwrap();
+            ).unwrap())
+            .unwrap()
+            .imported;
         assert_eq!(imported_csv, 1);
         let list_after = db.list_profiles().unwrap();
         let seller = list_after.iter().find(|p| p.name == "Seller, 01").unwrap();
@@ -2212,7 +2262,7 @@ mod tests {
         let ws = Workspace::open_at(&tmp_root).unwrap();
         let before = ws.list_profiles().unwrap().len();
         let csv = "name,group,os,brand,proxy\nGood,,macos,chrome,1.2.3.4:8080\nBad,,macos,chrome,host:notaport";
-        let err = ws.import_profiles_csv(csv).unwrap_err();
+        let err = ws.import_profiles_table(crate::import::parse_text(csv).unwrap()).unwrap_err();
         assert!(format!("{err:#}").contains("CSV row 3"), "{err:#}");
         // Nothing imported: a half-imported batch would leave the bad row's sibling rows behind.
         assert_eq!(ws.list_profiles().unwrap().len(), before);
@@ -2401,7 +2451,7 @@ mod tests {
         // 4. TSV (tab-delimited) import + JSON export to custom path + delete_flow
         let tsv = "name\tgroup\tos\tbrand\tproxy\ttotp_secret\ttags\tstartup_url\tnotes\n\
                    TSV Seller\tShopee\twindows\tedge\t1.2.3.4:8080\t\tWarmup\thttps://shopee.vn\tTab note";
-        assert_eq!(db.import_profiles_csv(tsv).unwrap(), 1);
+        assert_eq!(db.import_profiles_table(crate::import::parse_text(tsv).unwrap()).unwrap().imported, 1);
         let json_out = db.backups_dir().join("custom_export.json");
         let (written_path, exported_json) = db.export_profiles_json_to(Some(&json_out)).unwrap();
         assert_eq!(written_path, json_out);

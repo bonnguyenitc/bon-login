@@ -182,6 +182,7 @@ pub fn render_edit_profile_view(
     proxy_groups: &[(String, usize)],
     saved_proxies: &[SavedProxy],
     tag_choices: &[String],
+    installing_kernel: bool,
     cx: &mut Context<BonLoginApp>,
 ) -> Div {
     let is_edit = modal.draft.is_edit;
@@ -224,8 +225,9 @@ pub fn render_edit_profile_view(
     } else {
         os_platform.optimal_cores_for_seed(seed_num)
     };
-    let ua_preview = brand.user_agent_for(os_platform);
-    let browser_ver_preview = brand.version_for_seed(seed_num);
+    let ua_preview = brand.user_agent_for(os_platform, &p_ref.kernel);
+    let browser_ver_preview =
+        crate::kernel::moltskin_version(&kernel_pin).unwrap_or_else(|| brand.version_for_seed(seed_num)).to_string();
     let os_ver_preview = os_platform.os_version_for_seed(seed_num);
     let ram_preview = Profile::device_memory_for_seed(seed_num);
     let (webgl_vendor_preview, webgl_renderer_preview) =
@@ -638,7 +640,16 @@ pub fn render_edit_profile_view(
                                                             }
                                                         }))
                                                 }),
-                                        )),
+                                        ).children(crate::kernel::missing_releases(&modal.kernels).into_iter().map(|(version, name)| {
+                                            Button::new(SharedString::from(format!("kernel-get-{version}")))
+                                                .small()
+                                                .with_variant(BonTheme::row_action(cx))
+                                                .disabled(installing_kernel)
+                                                .label(format!("+ Download {name}"))
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    app.install_kernel_opts(false, Some(version), cx);
+                                                }))
+                                        }))),
                                 )
                                 .child(
                                     h_flex()
@@ -674,7 +685,7 @@ pub fn render_edit_profile_view(
                                                     let lbl = format!(
                                                         "{} ({})",
                                                         b.as_cli_str(),
-                                                        b.version_for_seed(seed_num)
+                                                        if b == brand { &browser_ver_preview } else { b.version_for_seed(seed_num) }
                                                     );
                                                     Button::new(SharedString::from(format!(
                                                         "brand-{}",

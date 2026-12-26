@@ -324,7 +324,7 @@ fn profile_summary_json_in(root_dir: &Path, p: &Profile) -> serde_json::Value {
         "os": p.os_platform.as_cli_str(),
         "os_version": p.os_version,
         "brand": p.brand.as_cli_str(),
-        "brand_version": p.brand_version,
+        "brand_version": crate::kernel::moltskin_version(&p.kernel).unwrap_or(&p.brand_version),
         "cores": p.hardware_concurrency,
         "gpu": p.gpu_spoofing.as_str(),
         "ip_policy": p.ip_policy.as_cli_str(),
@@ -651,12 +651,16 @@ fn print_cli_help() {
            bon-login focus <id|name>                                     Show a running browser window in front\n  \
            bon-login type <id|name> <text...>                            Human-type text into focused input via CDP (bypass paste block)\n  \
            bon-login totp <id|name> [--type]                             Generate 6-digit 2FA code (and optionally type into browser)\n  \
+           bon-login account list <id|name> | remove <id|name> <site> [username]  Saved website logins (passwords encrypted)\n  \
+           bon-login account add <id|name> <site> <username> --password <p|->     Save a login (`-` reads the password from stdin)\n  \
+           bon-login account fill <id|name> [--user <u>] [--submit]      Type the saved login & 2FA into the open page (site must match)\n  \
            bon-login screenshot <id|name> [--out <file>]                 Capture PNG screenshot of running profile via CDP\n  \
            bon-login preflight <id|name|--group <g>|--all> [--open]      Generate zero-bandwidth Stealth & Proxy Health Preflight Card\n  \
            bon-login audit <id|name>                                 Preflight card + PNG/JSON under audits/\n  \
            bon-login broadcast <open|type|totp> [val] [--group <g>]      Sync navigation/typing/2FA across running profiles\n  \
            bon-login synchronizer <master> [followers...|--group <g>] [--tile] [--duration <s>] Live 1-to-N mouse/key/scroll/URL mirror\n  \
            bon-login serve [--port <19820>]                              Start local HTTP JSON control plane for n8n/Python/agents\n  \
+             scripts written for AdsPower: bon-login serve --port 50325   (same /api/v1/browser/start|stop|active, user/*, group/list)\n  \
            bon-login agent <id|name> [--record <flow>] <ab args...>      Run agent-browser with human-like input (auto-records DOM steps)\n\n\
          AGENT FLOW PLAYBOOKS (`bon-login flow ...`):\n  \
            bon-login flow list                                           List saved DOM flows & required {{vars}}\n  \
@@ -697,7 +701,8 @@ fn print_cli_help() {
            bon-login profile export-zip <id|name|--group <g>|--all>      Export full profile archive (.zip with cookies & user-data)\n  \
            bon-login profile import-zip <zip_file>                       Restore profile from .zip archive\n  \
            bon-login profile export-csv [--out <file>]                   Export profiles to CSV\n  \
-           bon-login profile import-csv <csv_or_tsv_file>                Bulk import profiles from CSV/TSV\n  \
+           bon-login profile import <file>                               Bulk import CSV, TSV, XLSX or an AdsPower TXT export\n  \
+             (proxy, cookies, 2FA and logins; columns are matched by name; `import-csv` is the same command)\n  \
            bon-login profile trash [list|restore <id|--all>|empty]       Manage soft-deleted profiles in Trash\n  \
            bon-login profile wipe <id|name|--group <g>|--all>\n  \
            bon-login profile delete <id|name|--group <g>|--all> [--permanent]\n  \
@@ -725,7 +730,7 @@ fn print_cli_help() {
            bon-login ext remove <id|name>\n  \
            bon-login ext open <ext_id|name> [--profile <profile_id|name>]\n\n\
          KERNEL (`bon-login kernel ...`):\n  \
-           bon-login kernel status | list | install [--version <v>] [--force]\n  \
+           bon-login kernel status | list | install [--version <v>] [--force]     (`--version 159`: Moltskin's Chromium 159, opt-in per profile)\n  \
            bon-login kernel add <browser_binary_or_.app> [--name <n>] [--engine adryfish|cloak]  Use a kernel you installed\n\n\
          SCHEDULES (run while the app, `serve` or `schedule run` is open):\n  \
            bon-login schedule list | remove <id> | enable <id> | disable <id> | run\n  \
@@ -846,6 +851,7 @@ pub fn try_run_cli() -> Option<Result<()>> {
             "arrange" | "tile" => run_arrange_cli(&args[1..]),
             "type" | "human-type" => run_type_cli(&args[1..]),
             "totp" | "2fa" => run_totp_cli(&args[1..]),
+            "account" | "accounts" => run_account_cli(&args[1..]),
             "screenshot" | "shot" => run_screenshot_cli(&args[1..]),
             "preflight" | "start-page" => run_preflight_cli(&args[1..]),
             "audit" => run_audit_cli(&args[1..]),
@@ -1587,20 +1593,14 @@ fn run_profile_subcommand(args: &[String]) -> Result<()> {
             );
             Ok(())
         }
-        "import-csv" => {
+        "import-csv" | "import" => {
             let file = rest
                 .first()
-                .ok_or_else(|| anyhow!("Usage: bon-login profile import-csv <csv_or_tsv_file>"))?;
-            let raw = std::fs::read_to_string(file)
-                .with_context(|| format!("Failed to read CSV file '{file}'"))?;
-            let imported = db.import_profiles_csv(&raw)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": true,
-                    "imported": imported,
-                }))?
-            );
+                .ok_or_else(|| anyhow!("Usage: bon-login profile import <file.csv|.tsv|.xlsx|AdsPower .txt>"))?;
+            let report = db.import_profiles_table(crate::import::read_table(Path::new(file))?)?;
+            let mut out = serde_json::to_value(&report)?;
+            out["ok"] = true.into();
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         "export-zip" => {
@@ -2698,6 +2698,7 @@ fn run_kernel_subcommand(args: &[String]) -> Result<()> {
                 None => None,
                 Some("adryfish") => Some(crate::kernel::KernelEngine::Adryfish),
                 Some("cloak") => Some(crate::kernel::KernelEngine::Cloak),
+                Some("moltskin") => bail!("Install that kernel with: bon-login kernel install --version 159"),
                 Some(other) => bail!("--engine must be adryfish or cloak, got '{other}'"),
             };
             let k = crate::kernel::add_custom_kernel(Path::new(path), opt("--name"), engine)?;
@@ -2709,7 +2710,7 @@ fn run_kernel_subcommand(args: &[String]) -> Result<()> {
         }
         "install" | "download" | "update" => {
             let version = args.windows(2).find(|w| w[0] == "--version").map(|w| w[1].as_str());
-            let k = install_adryfish_kernel_blocking_opts(force, version)?;
+            let k = install_kernel_blocking(force, version)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2841,6 +2842,58 @@ fn run_totp_cli(args: &[String]) -> Result<()> {
             "typed": typed,
         }))?
     );
+    Ok(())
+}
+
+fn run_account_cli(args: &[String]) -> Result<()> {
+    const USAGE: &str = "Usage: bon-login account list <id|name> | add <id|name> <site> <username> --password <p|-> \
+                         | remove <id|name> <site> [username] | fill <id|name> [--user <username>] [--submit]";
+    let (sub, target) = match args {
+        [sub, target, ..] => (sub.as_str(), target),
+        _ => bail!(USAGE),
+    };
+    let mut words: Vec<&str> = Vec::new();
+    let (mut password, mut user, mut submit) = (None, None, false);
+    let mut rest = args[2..].iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--password" => password = Some(rest.next().context(USAGE)?.clone()),
+            "--user" => user = Some(rest.next().context(USAGE)?.as_str()),
+            "--submit" => submit = true,
+            w if w.starts_with("--") => bail!("Unknown flag '{w}'. {USAGE}"),
+            w => words.push(w),
+        }
+    }
+    let db = crate::db::Database::open_default()?;
+    let profiles = db.list_profiles()?;
+    let p = find_profile_by_query(&profiles, target)?;
+    let out = match (sub, words.as_slice()) {
+        ("list" | "ls", []) => serde_json::json!({"ok": true, "accounts": db.list_accounts(&p.id)?}),
+        ("add" | "set", [site, username]) => {
+            let mut secret = password.context("Pass the password with --password <p>, or --password - to read it from stdin")?;
+            if secret == "-" {
+                secret.clear();
+                std::io::stdin().read_line(&mut secret)?;
+                secret.truncate(secret.trim_end_matches(['\r', '\n']).len());
+            }
+            serde_json::json!({"ok": true, "account": db.save_account(&p.id, site, username, &secret)?})
+        }
+        ("remove" | "delete", [site, username @ ..]) if username.len() <= 1 => {
+            let removed = db.remove_account(&p.id, site, username.first().copied())?;
+            if removed == 0 {
+                bail!("Profile '{}' has no such saved login", p.name);
+            }
+            serde_json::json!({"ok": true, "removed": removed})
+        }
+        ("fill", []) => {
+            let rt = db
+                .probe_live_runtime(&p.id)
+                .ok_or_else(|| anyhow!("Profile '{}' (bon_{}) is not running", p.name, p.short_id()))?;
+            crate::launcher::cdp_autofill_login(&db, p, rt.cdp_port, user, submit)?
+        }
+        _ => bail!(USAGE),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
@@ -3206,13 +3259,150 @@ impl ControlEngine {
         }
     }
 
+    /// AdsPower Local API v1, so scripts written for it drive BonLogin profiles unchanged.
+    async fn adspower_request(&self, path: &str, query: &str, body: &str) -> Result<serde_json::Value> {
+        let mut params: serde_json::Map<String, serde_json::Value> = match body.trim() {
+            "" => Default::default(),
+            raw => serde_json::from_str(raw).context("The request body must be a JSON object")?,
+        };
+        for (k, v) in query.split('&').filter_map(|kv| kv.split_once('=')) {
+            params.insert(percent_decode(k), percent_decode(&v.replace('+', " ")).into());
+        }
+        let text = |key: &str| match params.get(key) {
+            Some(serde_json::Value::String(s)) => s.trim().to_string(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        let profile = || -> Result<Profile> {
+            let id = text("user_id");
+            if id.is_empty() {
+                bail!("user_id is required (serial_number is not supported)");
+            }
+            let db = self.db.lock().map_err(|_| anyhow!("Database lock poisoned"))?;
+            Ok(find_profile_by_query(&db.list_profiles()?, &id)?.clone())
+        };
+        let endpoints = |info: &RuntimeInfo| {
+            serde_json::json!({
+                "status": "Active",
+                "ws": {"puppeteer": info.ws_url, "selenium": format!("127.0.0.1:{}", info.cdp_port)},
+                "debug_port": info.cdp_port.to_string(),
+                "webdriver": "",
+            })
+        };
+        match path.trim_start_matches("/api/v1/") {
+            "browser/start" => Ok(endpoints(&self.ensure_profile_running(&profile()?).await?)),
+            "browser/stop" => {
+                let (p, sup) = (profile()?, self.supervisor.clone());
+                let stopped = tokio::task::spawn_blocking(move || sup.stop(&p.id, &p.short_id())).await?;
+                self.notify_mutation();
+                if !stopped {
+                    bail!("The browser is not open");
+                }
+                Ok(serde_json::json!({}))
+            }
+            "browser/active" => {
+                let (p, sup) = (profile()?, self.supervisor.clone());
+                let live = tokio::task::spawn_blocking(move || sup.live_info(&p.id)).await?;
+                Ok(live.map_or(serde_json::json!({"status": "Inactive"}), |i| endpoints(&i)))
+            }
+            "user/list" => {
+                let size: usize = text("page_size").parse().unwrap_or(50).clamp(1, 200);
+                let page: usize = text("page").parse().unwrap_or(1).max(1);
+                let (id, group) = (text("user_id"), text("group_id"));
+                let db = self.db.lock().map_err(|_| anyhow!("Database lock poisoned"))?;
+                let mut all = db.list_profiles()?;
+                all.retain(|p| (id.is_empty() || p.id == id || p.short_id() == id) && (group.is_empty() || group == "0" || p.group_tag == group));
+                let users: Vec<_> = all
+                    .iter()
+                    .skip((page - 1).saturating_mul(size))
+                    .take(size)
+                    .map(|p| {
+                        let geo = p.resolved_geo.as_ref();
+                        serde_json::json!({
+                            "user_id": p.id,
+                            "serial_number": "",
+                            "name": p.name,
+                            "group_id": p.group_tag,
+                            "group_name": p.group_tag,
+                            "remark": p.notes,
+                            "ip": geo.map_or("", |g| &g.ip),
+                            "ip_country": geo.map_or("", |g| &g.country_code).to_ascii_lowercase(),
+                            "created_time": p.created_at.to_string(),
+                            "last_open_time": p.last_launched_at.unwrap_or(0).to_string(),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({"list": users, "page": page, "page_size": size, "total": all.len()}))
+            }
+            "group/list" => {
+                let db = self.db.lock().map_err(|_| anyhow!("Database lock poisoned"))?;
+                let groups: Vec<_> =
+                    db.list_groups()?.into_iter().map(|g| serde_json::json!({"group_id": g, "group_name": g})).collect();
+                Ok(serde_json::json!({"list": groups, "page": 1, "page_size": groups.len()}))
+            }
+            "user/create" => {
+                // The same columns as an AdsPower export, so creating and importing cannot drift apart.
+                let mut row = vec![("name", text("name")), ("group", text("group_id")), ("remark", text("remark"))];
+                if row[0].1.is_empty() {
+                    row[0].1 = "AdsPower profile".to_string();
+                }
+                if row[1].1 == "0" {
+                    row[1].1.clear();
+                }
+                for key in ["domain_name", "username", "password", "fakey"] {
+                    row.push((key, text(key)));
+                }
+                let urls = params.get("open_urls").and_then(|v| v.as_array());
+                let urls: Vec<&str> = urls.into_iter().flatten().filter_map(|u| u.as_str()).collect();
+                row.push(("open_urls", urls.join(",")));
+                let cookies = params.get("cookie").filter(|c| !c.is_null());
+                row.push(("cookie", cookies.map_or_else(String::new, |c| c.as_str().map_or_else(|| c.to_string(), str::to_string))));
+                let cfg = params.get("user_proxy_config").cloned().unwrap_or_default();
+                let proxy = |key: &str| match &cfg[key] {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                let direct = proxy("proxy_soft") == "no_proxy";
+                row.push(("proxytype", if direct { "noproxy".to_string() } else { proxy("proxy_type") }));
+                for key in ["proxy_host", "proxy_port", "proxy_user", "proxy_password"] {
+                    row.push((key, proxy(key)));
+                }
+                row.push(("proxyid", text("proxyid")));
+                if !direct && !cfg.is_null() && proxy("proxy_host").is_empty() {
+                    bail!("user_proxy_config needs proxy_host and proxy_port, or proxy_soft \"no_proxy\"");
+                }
+                let (header, cells): (Vec<String>, Vec<String>) = row.into_iter().map(|(k, v)| (k.to_string(), v)).unzip();
+                let db = self.db.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    db.lock().map_err(|_| anyhow!("Database lock poisoned"))?.import_profiles_table(vec![header, cells])
+                })
+                .await??;
+                self.notify_mutation();
+                let id = report.ids.first().context("No profile was created")?;
+                Ok(serde_json::json!({"id": id, "serial_number": ""}))
+            }
+            other => bail!("/api/v1/{other} is not supported. Use the BonLogin CLI or API for it"),
+        }
+    }
+
     pub async fn handle_http(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let clean_path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
         match (method, clean_path) {
+            // `code` and `msg` are what AdsPower clients look for on /status.
             ("GET", "" | "/health" | "/status") => (
                 200,
-                serde_json::json!({"ok": true, "service": "bon-login"}).to_string(),
+                serde_json::json!({"ok": true, "service": "bon-login", "code": 0, "msg": "success"}).to_string(),
             ),
+            ("GET" | "POST", p) if p.starts_with("/api/v1/") => {
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let reply = match self.adspower_request(p, query, body).await {
+                    Ok(data) => serde_json::json!({"code": 0, "msg": "success", "data": data}),
+                    // AdsPower reports failures in the body of a 200 reply, and its clients only look there.
+                    Err(e) => serde_json::json!({"code": -1, "msg": format!("{e:#}"), "data": {}}),
+                };
+                (200, reply.to_string())
+            }
             ("GET", "/profiles") => {
                 let engine = self.clone();
                 tokio::task::spawn_blocking(move || {
@@ -3686,6 +3876,39 @@ impl ControlEngine {
                         )
                         .await
                     }
+                    "autofill" => {
+                        let Some(rt) = self.supervisor.live_info(&profile.id) else {
+                            return (
+                                409,
+                                serde_json::json!({"ok": false, "error": "Profile is not running"})
+                                    .to_string(),
+                            );
+                        };
+                        // Its own connection: typing takes seconds and must not hold the shared lock.
+                        let root_dir = self.supervisor.root_dir().to_path_buf();
+                        #[derive(Default, serde::Deserialize)]
+                        #[serde(default, deny_unknown_fields)]
+                        struct Autofill {
+                            user: Option<String>,
+                            submit: bool,
+                        }
+                        let opts: Autofill = match body.trim() {
+                            "" => Autofill::default(),
+                            raw => match serde_json::from_str(raw) {
+                                Ok(o) => o,
+                                Err(e) => return (400, serde_json::json!({"ok": false, "error": format!("Bad body: {e}")}).to_string()),
+                            },
+                        };
+                        Self::run_blocking_json(
+                            400,
+                            move || {
+                                let db = crate::db::Database::open_at(&root_dir)?;
+                                crate::launcher::cdp_autofill_login(&db, &profile, rt.cdp_port, opts.user.as_deref(), opts.submit)
+                            },
+                            |filled| filled,
+                        )
+                        .await
+                    }
                     "screenshot" => {
                         let Some(rt) = self.supervisor.live_info(&profile.id) else {
                             return (
@@ -3908,7 +4131,9 @@ pub async fn serve_control_http_with_engine(
                         has_forbidden_hdr = true;
                     } else if k.eq_ignore_ascii_case("host") {
                         let host_only = v.split(':').next().unwrap_or("");
-                        if host_only == "127.0.0.1" || host_only == "localhost" {
+                        // AdsPower's own name for 127.0.0.1; its scripts use it instead of the address.
+                        let adspower = matches!(host_only, "local.adspower.net" | "local.adspower.com");
+                        if host_only == "127.0.0.1" || host_only == "localhost" || adspower {
                             has_valid_host = true;
                         } else {
                             has_forbidden_hdr = true;
@@ -3979,6 +4204,7 @@ pub const CONTROL_HTTP_ENDPOINTS: &[&str] = &[
     "POST /profiles/:id/clean-cache",
     "POST /profiles/:id/type",
     "POST /profiles/:id/totp",
+    "POST /profiles/:id/autofill",
     "POST /profiles/:id/screenshot",
     "POST /profiles/:id/preflight",
     "POST /profiles/:id/seed",
@@ -3988,6 +4214,7 @@ pub const CONTROL_HTTP_ENDPOINTS: &[&str] = &[
     "GET /synchronizer",
     "POST /synchronizer/start",
     "POST /synchronizer/stop",
+    "GET /api/v1/browser/start|stop|active, /api/v1/user/list, /api/v1/group/list, POST /api/v1/user/create (AdsPower)",
 ];
 
 async fn run_serve_cli(args: &[String]) -> Result<()> {
@@ -4756,4 +4983,44 @@ mod tests {
         sup.stop_all();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn adspower_scripts_get_adspower_shaped_replies() {
+        let root = std::env::temp_dir().join(format!("bon_ads_{}", rand::random::<u32>()));
+        let engine = ControlEngine::open_at(&root).unwrap();
+        let call = async |method: &str, path: &str, body: &str| -> serde_json::Value {
+            let (status, raw) = engine.handle_http(method, path, body).await;
+            assert_eq!(status, 200, "{path}");
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(call("GET", "/status", "").await["code"], 0);
+        let made = call(
+            "POST",
+            "/api/v1/user/create",
+            r#"{"name":"Ads, One","group_id":"0","domain_name":"facebook.com","username":"amy","password":"pw",
+               "user_proxy_config":{"proxy_soft":"other","proxy_type":"socks5","proxy_host":"127.0.0.1","proxy_port":"1","proxy_user":"u"}}"#,
+        )
+        .await;
+        assert_eq!(made["code"], 0, "{made}");
+        let id = made["data"]["id"].as_str().unwrap().to_string();
+        {
+            let db = engine.db.lock().unwrap();
+            let p = db.list_profiles().unwrap().into_iter().find(|p| p.id == id).unwrap();
+            assert_eq!((p.name.as_str(), p.proxy.unwrap().port), ("Ads, One", 1));
+            assert_eq!(db.credential_for_host(&id, "facebook.com", None).unwrap().password, "pw");
+        }
+        // Never fall back to the real IP when the proxy part of the request is unusable.
+        for cfg in [r#"{"proxy_type":"http"}"#, r#"{"proxy_type":"http","proxy_host":"1.2.3.4"}"#] {
+            let r = call("POST", "/api/v1/user/create", &format!(r#"{{"name":"x","user_proxy_config":{cfg}}}"#)).await;
+            assert_eq!(r["code"], -1, "{r}");
+        }
+        let list = call("GET", &format!("/api/v1/user/list?page_size=1&user_id={id}"), "").await;
+        assert_eq!((&list["data"]["total"], &list["data"]["list"][0]["name"]), (&1.into(), &"Ads, One".into()));
+        assert_eq!(call("GET", &format!("/api/v1/browser/active?user_id={id}"), "").await["data"]["status"], "Inactive");
+        for path in ["browser/start", "browser/start?serial_number=1", "browser/active?user_id=nope", "user/delete"] {
+            assert_eq!(call("GET", &format!("/api/v1/{path}"), "").await["code"], -1, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

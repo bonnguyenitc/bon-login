@@ -109,6 +109,102 @@ fn parse_unzip_total_bytes(out: &str) -> Option<u64> {
     line.split(" bytes uncompressed").next()?.rsplit(' ').next()?.parse().ok()
 }
 
+/// The 32-byte key that encrypts saved logins, kept by the operating system for this user.
+/// `Ok(None)` when there is none yet and `create` is false.
+#[cfg_attr(test, allow(dead_code))]
+pub fn vault_key(create: bool) -> anyhow::Result<Option<[u8; 32]>> {
+    if let Some(k) = read_vault_key()? {
+        return Ok(Some(k));
+    }
+    if !create {
+        return Ok(None);
+    }
+    store_vault_key(&rand::random())?;
+    // Read back: when two processes race, both must end up with the one that was stored.
+    read_vault_key()
+}
+
+/// Goes through Apple's `security` tool, so a rebuilt or updated BonLogin never triggers a Keychain prompt.
+#[cfg(not(windows))]
+const VAULT_ITEM: [&str; 4] = ["-s", "com.bonlogin.app.vault", "-a", "vault"];
+
+#[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
+fn read_vault_key() -> anyhow::Result<Option<[u8; 32]>> {
+    use base64::Engine;
+    const NOT_FOUND: i32 = 44;
+    let out = command("/usr/bin/security")
+        .arg("find-generic-password")
+        .args(VAULT_ITEM)
+        .arg("-w")
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if out.status.code() == Some(NOT_FOUND) {
+        return Ok(None);
+    }
+    if !out.status.success() {
+        anyhow::bail!("Cannot read the login key from the Keychain: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let raw = base64::engine::general_purpose::STANDARD.decode(out.stdout.trim_ascii())?;
+    Ok(Some(raw.try_into().map_err(|_| anyhow::anyhow!("The login key in the Keychain is damaged"))?))
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
+fn store_vault_key(key: &[u8; 32]) -> anyhow::Result<()> {
+    use base64::Engine;
+    use std::io::Write;
+    // Over stdin: other processes can read command-line arguments.
+    let mut child = command("/usr/bin/security")
+        .arg("-i")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let secret = base64::engine::general_purpose::STANDARD.encode(key);
+    if let Some(mut stdin) = child.stdin.take() {
+        writeln!(stdin, "add-generic-password {} -w {secret}", VAULT_ITEM.join(" "))?;
+    }
+    child.wait()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn vault_key_path() -> std::path::PathBuf {
+    crate::db::system_app_data_dir().join("vault.key")
+}
+
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+fn read_vault_key() -> anyhow::Result<Option<[u8; 32]>> {
+    let sealed = match std::fs::read(vault_key_path()) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let raw = win::dpapi(&sealed, false).ok_or_else(|| anyhow::anyhow!("Windows cannot unlock the login key for this user"))?;
+    Ok(Some(raw.try_into().map_err(|_| anyhow::anyhow!("The login key file is damaged"))?))
+}
+
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+fn store_vault_key(key: &[u8; 32]) -> anyhow::Result<()> {
+    let sealed = win::dpapi(key, true).ok_or_else(|| anyhow::anyhow!("Windows could not protect the login key"))?;
+    let path = vault_key_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A finished file linked into place: never half-written, and never replaces a key that is already there.
+    let tmp = path.with_extension(format!("tmp-{}", rand::random::<u32>()));
+    std::fs::write(&tmp, sealed)?;
+    let linked = std::fs::hard_link(&tmp, &path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Native open-file dialog. Blocks, so call it off the UI thread. `types` are extensions without the dot.
 pub fn choose_file_blocking(prompt: &str, types: &[&str]) -> Option<String> {
     #[cfg(windows)]
@@ -195,7 +291,45 @@ pub mod win {
         fn GetStdHandle(which: u32) -> Handle;
         fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
         fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }
+    #[repr(C)]
+    struct DataBlob {
+        len: u32,
+        data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(input: *const DataBlob, desc: *const u16, entropy: *const DataBlob, reserved: *const c_void, prompt: *const c_void, flags: u32, out: *mut DataBlob) -> i32;
+        fn CryptUnprotectData(input: *const DataBlob, desc: *mut *mut u16, entropy: *const DataBlob, reserved: *const c_void, prompt: *const c_void, flags: u32, out: *mut DataBlob) -> i32;
+    }
+
+    /// Encrypts (`protect`) or decrypts bytes with the signed-in user's Windows key.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn dpapi(bytes: &[u8], protect: bool) -> Option<Vec<u8>> {
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
+        let input = DataBlob { len: bytes.len().try_into().ok()?, data: bytes.as_ptr().cast_mut() };
+        let mut out = DataBlob { len: 0, data: std::ptr::null_mut() };
+        let none = std::ptr::null();
+        // SAFETY: `input` borrows `bytes` for the call and is only read; optional pointers are null.
+        let ok = unsafe {
+            if protect {
+                CryptProtectData(&input, std::ptr::null(), std::ptr::null(), none, none, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            } else {
+                CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), none, none, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            }
+        };
+        if ok == 0 || out.data.is_null() {
+            return None;
+        }
+        // SAFETY: on success Windows returns `len` readable bytes that the caller frees with LocalFree.
+        unsafe {
+            let copy = std::slice::from_raw_parts(out.data, out.len as usize).to_vec();
+            LocalFree(out.data.cast());
+            Some(copy)
+        }
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn EnumWindows(cb: unsafe extern "system" fn(Handle, isize) -> i32, param: isize) -> i32;

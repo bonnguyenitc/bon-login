@@ -5,7 +5,7 @@ use gpui_kit::component::{
     *,
 };
 use gpui_kit::*;
-use crate::models::{Profile, ProxyProtocol};
+use crate::models::{Profile, ProfileStatus, ProxyProtocol};
 use crate::ui::theme::{BonTheme, SfSymbol};
 use crate::ui::workspace_views::{
     field_label, render_batch_browser_os_selector, render_batch_group_dropdown,
@@ -40,6 +40,10 @@ pub struct QuickMetaModalState {
     pub bookmarks: Vec<(String, String)>,
     pub bm_name_input: Entity<InputState>,
     pub bm_url_input: Entity<InputState>,
+    pub logins: Vec<crate::vault::SiteAccount>,
+    pub login_site_input: Entity<InputState>,
+    pub login_user_input: Entity<InputState>,
+    pub login_pass_input: Entity<InputState>,
 }
 
 #[derive(Clone)]
@@ -1665,7 +1669,7 @@ pub fn render_popup_modal(
                     .find(|p| &p.id == pid)
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| "Profile".to_string());
-                format!("{}  Bookmarks, Tags, Note & 2FA — {name}", SfSymbol::TAG_FILL)
+                format!("{}  Bookmarks, Tags, Note, 2FA & Logins — {name}", SfSymbol::TAG_FILL)
             } else {
                 format!(
                     "{}  Batch Bookmarks, Tags & Note ({} selected)",
@@ -1856,6 +1860,83 @@ pub fn render_popup_modal(
                                 })),
                         )
                         .child(Input::new(&qm.totp_input))
+                }))
+                .children(qm.profile_id.clone().map(|pid| {
+                    let running = matches!(app.statuses.get(&pid), Some(ProfileStatus::Running(_)));
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(field_label("Saved logins (encrypted, filled only on their own website)"))
+                        .children((!qm.logins.is_empty()).then(|| {
+                            v_flex().id("qm-logins").w_full().max_h(px(96.)).gap_1().overflow_y_scroll().children(
+                                qm.logins.iter().enumerate().map(|(i, login)| {
+                                    let (gone, fill, pid) = (login.clone(), login.username.clone(), pid.clone());
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(BonTheme::text_primary())
+                                                .child(format!("{}  ·  {}", login.site, login.username)),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("qm-login-fill-{i}")))
+                                                .with_variant(BonTheme::outline_blue(cx))
+                                                .xsmall()
+                                                .label("Fill")
+                                                .disabled(!running)
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    app.autofill_saved_login(&pid, Some(fill.clone()), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("qm-login-del-{i}")))
+                                                .with_variant(BonTheme::row_action(cx))
+                                                .xsmall()
+                                                .label("Remove")
+                                                .on_click(cx.listener(move |app, _, window, cx| {
+                                                    let gone = gone.clone();
+                                                    app.change_quick_meta_logins(
+                                                        move |db, pid| {
+                                                            db.remove_account(pid, &gone.site, Some(&gone.username)).map(|_| ())
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                }),
+                            )
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(div().w(px(118.)).flex_shrink_0().child(Input::new(&qm.login_site_input)))
+                                .child(div().flex_1().child(Input::new(&qm.login_user_input)))
+                                .child(div().w(px(110.)).flex_shrink_0().child(Input::new(&qm.login_pass_input)))
+                                .child(
+                                    Button::new("qm-login-add")
+                                        .with_variant(BonTheme::outline_blue(cx))
+                                        .small()
+                                        .label("+ Add")
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            let Some(ActivePopupModal::QuickMeta(m)) = &app.popup_modal else { return };
+                                            let [site, user, pass] = [&m.login_site_input, &m.login_user_input, &m.login_pass_input]
+                                                .map(|i| i.read(cx).value().to_string());
+                                            app.change_quick_meta_logins(
+                                                move |db, pid| db.save_account(pid, &site, &user, &pass).map(|_| ()),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
                 }))
                 .child({
                     let qm_bms = qm.bookmarks.clone();

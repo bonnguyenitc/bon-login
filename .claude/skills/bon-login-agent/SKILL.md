@@ -46,6 +46,10 @@ bon-login type <short_id|name> <text...>
 # Generate 6-digit 2FA TOTP code (add --type to auto-type code + Enter into running browser)
 bon-login totp <short_id|name> [--type]
 
+# Type the login saved for the open website (username, password, 2FA). Never prints the password.
+bon-login account list <short_id|name>
+bon-login account fill <short_id|name> [--user <username>] [--submit]
+
 # Capture PNG screenshot of active tab via CDP Page.captureScreenshot
 bon-login screenshot <short_id|name> [--out ./shot.png]
 
@@ -93,7 +97,7 @@ bon-login profile import-cookies <id|name> <./cookies.json_or_raw_json>
 bon-login profile export-zip <id|name>
 bon-login profile import-zip ./archive.zip
 bon-login profile export-csv [--out ./profiles.csv]
-bon-login profile import-csv ./profiles.csv
+bon-login profile import ./profiles.csv   # also .tsv, .xlsx, AdsPower .txt
 bon-login profile trash [list|restore <id|--all>|empty]
 bon-login profile wipe <id|name|--group <g>|--all>
 bon-login profile delete <id|name|--group <g>|--all>
@@ -145,7 +149,7 @@ bon-login ext open <ext_id|name> [--profile <profile_id|name>]
 
 bon-login kernel status
 bon-login kernel check
-bon-login kernel install [--version <v>] [--force]
+bon-login kernel install [--version <v>] [--force]   # --version 159: Moltskin Chromium 159, opt-in per profile
 bon-login kernel list
 
 # Pins, templates, schedules, extension updates, MCP

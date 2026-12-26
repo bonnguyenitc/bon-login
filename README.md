@@ -79,9 +79,11 @@ Checked against public changelogs and docs in December 2026. Donut Browser and C
 - **Bookmarks Bar Manager:** Manage per-profile Bookmarks Bar items from the UI (`Overview`, `Bookmarks` tab, `Quick Meta`, or `Detail` drawer). Clicking a bookmark chip on a running profile navigates the active tab immediately.
 - **Window Tile & Grid Arranger (`Browser.setWindowBounds`):** Tile all or selected running browsers across any connected macOS display (`Auto Fit`, `2×1`, `2×2`, `3×2`, `4×2`, or custom `W,H`) using pure Browser-domain CDP—zero `Emulation.*` viewport leaks.
 - **Clipboard Sync & Human Typing (`Input.dispatchKeyEvent`):** Bypass paste-blocking forms by typing clipboard text character-by-character into one or all running browsers simultaneously.
+- **Saved Logins & Autofill:** Keep website usernames and passwords per profile, encrypted with AES-256-GCM (key in the macOS Keychain, or protected by Windows DPAPI). Autofill clicks and types the username, password and 2FA code with real input events, only on the website the login was saved for. Saved logins are never part of an export.
 - **Backups, CSV Bulk I/O, Disk Cache Cleaner & Trash Bin:**
   - **Portable `.zip` Profile Archives:** Export/restore full profile archives (`.zip` containing metadata, pre-launch cookies, and essential `user-data-dir` Cookies/LocalStorage/IndexedDB).
   - **CSV / TSV & JSON Backup:** Bulk import/export profiles via CSV, TSV, or JSON.
+  - **Moving from another browser:** Import also reads `.xlsx` sheets (including BitBrowser exports) and AdsPower `.txt` exports: proxy, cookies, 2FA and website logins. Columns are matched by name, and the report lists the ones it ignored.
   - ⚠️ `.zip`, JSON and CSV exports contain proxy passwords and 2FA (TOTP) secrets in plain text. Do not share them.
   - **Clean Cache vs. Wipe Data:** Strip megabytes of Chromium shader/cache bloat while keeping cookies (`🧹 Clean Cache`), or reset a profile's browser directory cleanly while keeping its fingerprint config (`🧼 Wipe Data`).
   - **Soft-Delete Trash Bin:** Deleted profiles move to the `Trash` tab with full data preserved until restored or permanently wiped.
@@ -199,7 +201,7 @@ The package holds two copies of one program: `BonLogin.exe` is the desktop app, 
 - **`⚡ Quick add`:** Batch-create up to 50 profiles at once with custom name prefixes, OS (`Windows 11` / `Mac OS` / `Linux`), browser brand (`Chrome` / `Edge`), group assignment, and round-robin proxy selection.
 
 ### 2. Profiles Workspace (`Local` | `Groups` | `Trash`)
-- **Toolbar Actions:** Search by name/ID/IP/tag/note/seed, **`🧹 Clean Cache`**, **`📊 Import CSV`**, **`📤 Export CSV`**, **`📥 Import JSON`**, and **`📥 Import .zip`**.
+- **Toolbar Actions:** Search by name/ID/IP/tag/note/seed, **`🧹 Clean Cache`**, **`📊 Import CSV, XLSX, AdsPower`**, **`📤 Export CSV`**, **`📥 Import JSON`**, and **`📥 Import .zip`**.
 - **Batch Action Bar** (appears when 1+ profiles are checked):
   - **`▶ Start N` / `■ Stop N`** — Launch or gracefully stop selected profiles.
   - **`🖥️ Arrange N`** — Tile selected running browser windows.
@@ -212,7 +214,7 @@ The package holds two copies of one program: `BonLogin.exe` is the desktop app, 
   - **`⋯` Menu:** Copy IDs, Copy names, Export `.zip` archives, Export JSON backup, or Move to Trash.
 - **Row `⋯` Context Menu & Right-Hand `Detail` Drawer:**
   - Inspect live fingerprint parameters, **Disk Usage**, **Bookmarks** (1-click open in active tab), and live **2FA TOTP** countdown badge.
-  - Actions: `Edit`, `Bookmarks, Tags & 2FA`, `Copy 2FA Code`, `Focus Browser Window`, `Human-Type Clipboard`, `Capture Screenshot`, `Rotate Proxy IP`, `Cookie Robot (Warm-up)`, `Agent Flows (Playbooks)`, `Copy Agent CLI`, `Copy Pinned-Tab CLI`, `Import/Export Cookies`, `Export Backup (.zip)`, `Clean Disk Cache`, `Wipe Browser Data`, `Clone (1-click)`, `Clone Multiple...`, `Copy ID`, `Copy Proxy`, `Move to Trash`.
+  - Actions: `Edit`, `Bookmarks, Tags, 2FA & Logins`, `Autofill Saved Login`, `Copy 2FA Code`, `Focus Browser Window`, `Human-Type Clipboard`, `Capture Screenshot`, `Rotate Proxy IP`, `Cookie Robot (Warm-up)`, `Agent Flows (Playbooks)`, `Copy Agent CLI`, `Copy Pinned-Tab CLI`, `Import/Export Cookies`, `Export Backup (.zip)`, `Clean Disk Cache`, `Wipe Browser Data`, `Clone (1-click)`, `Clone Multiple...`, `Copy ID`, `Copy Proxy`, `Move to Trash`.
 
 ### 3. Proxy Management Workspace
 - Import HTTP/SOCKS5 proxies (`1 per line`), filter or delete `#tags`, track `Started at` / `Expired at` badges, and view how many profiles use each proxy.
@@ -254,6 +256,12 @@ bon-login screenshot <id|name> [--out <file.png>]
 
 # Generate (and optionally open) a zero-bandwidth local Stealth & Proxy Health Preflight Card
 bon-login preflight <id|name|--group <g>|--all> [--open]
+# Website logins, encrypted. `--password -` reads the password from stdin, so it stays out of shell history
+bon-login account add <id|name> <site> <username> --password <p|->
+bon-login account list <id|name>
+bon-login account remove <id|name> <site> [username]
+bon-login account fill <id|name> [--user <username>] [--submit]
+
 # Broadcast URL navigation, human typing, or per-profile 2FA across running browsers
 bon-login broadcast <open|type|totp> [value] [--group <group>]
 
@@ -303,7 +311,7 @@ bon-login profile import-cookies <id|name> <file_or_raw_cookie_payload>
 bon-login profile export-zip <id|name|--group <g>|--all>
 bon-login profile import-zip <archive.zip>
 bon-login profile export-csv [--out <file.csv>]
-bon-login profile import-csv <file.csv>
+bon-login profile import <file.csv|.tsv|.xlsx|adspower.txt>   # `import-csv` is the same command
 bon-login profile backup [--out <backup.json>]
 bon-login profile restore <backup.json>
 bon-login profile clean-cache <id|name|--group <g>|--all>
@@ -327,6 +335,8 @@ bon-login schedule list | remove <id> | enable <id> | disable <id> | run
 bon-login mcp config
 claude mcp add bonlogin -- bon-login mcp
 ```
+
+**Chromium 159 (Moltskin kernel):** `bon-login kernel install --version 159`, or **+ Download** in `Edit Profile > Kernel`. It is opt-in per profile (`profile update <id> --kernel moltskin-159.0.8154.113`), Chrome brand only; 148 stays the default. macOS Apple Silicon and Windows x64.
 
 `kernel add` only points at a browser you installed yourself. CloakBrowser needs its own license key, and its license requires an OEM agreement to ship it inside a product.
 
@@ -472,6 +482,7 @@ Toggle **`🔌 Local API`** in the top header bar or run `bon-login serve [--por
 | `POST /profiles/<id\|name>/clean-cache` | Clean Chromium disk cache for a stopped profile |
 | `POST /profiles/<id\|name>/type` | Human-type raw request body into the active browser input |
 | `POST /profiles/<id\|name>/totp` | Generate and human-type the profile's 6-digit 2FA TOTP code |
+| `POST /profiles/<id\|name>/autofill` | Type the saved login and 2FA code into the open page (optional JSON `{"user": "...", "submit": true}`; `submit` also presses Enter) |
 | `POST /profiles/<id\|name>/screenshot` | Capture a PNG screenshot and return its file path |
 | `POST /profiles/<id\|name>/preflight` | Generate local Stealth & Proxy Preflight Card HTML and navigate if running |
 | `POST /profiles/<id\|name>/seed` | Launch/attach profile and warm up cookies by visiting its seed URLs |
@@ -487,6 +498,10 @@ curl -X POST http://127.0.0.1:19820/profiles/a1b2c3d4/launch
 curl -X POST http://127.0.0.1:19820/profiles/a1b2c3d4/totp
 ```
 
+### AdsPower-compatible API
+
+Scripts written for AdsPower's Local API v1 work without changes: run `bon-login serve --port 50325`, or turn on **`AdsPower port`** next to the Local API button. Supported: `/status`, `/api/v1/browser/start`, `stop`, `active`, `/api/v1/user/list`, `/api/v1/user/create`, `/api/v1/group/list`. `user_id` is the BonLogin profile ID. `serial_number`, `user/update` and `user/delete` are not supported, and no chromedriver path is returned (`webdriver` is empty).
+
 ---
 
 ## Data Storage Layout
@@ -495,7 +510,7 @@ All application data is stored locally under `~/Library/Application Support/com.
 
 | Path | Description |
 | :--- | :--- |
-| `bonlogin.sqlite3` | Local SQLite database (WAL mode: `profiles`, `proxies`, `profile_groups`, `proxy_tags`, `extensions`) |
+| `bonlogin.sqlite3` | Local SQLite database (WAL mode: `profiles`, `proxies`, `profile_groups`, `proxy_tags`, `extensions`, `profile_accounts` with encrypted passwords) |
 | `kernels/chromium-148.0.7778.215/` | Unquarantined `adryfish/fingerprint-chromium` macOS `.app` bundle |
 | `profiles/<profile_uuid>/` | Isolated Chromium `--user-data-dir` (plus `bon_runtime.json` & `DevToolsActivePort`) |
 | `states/bon_<id8>_prelaunch.json` | Normalized pre-launch & exported cookie/storage bundles |
@@ -533,3 +548,5 @@ High-leverage operator & stealth automation features planned and delivered under
 ## License
 
 Released under the [MIT License](LICENSE).
+
+The Chromium 159 kernel is downloaded from the Moltskin Browser project, and its launch flags and the AdsPower/BitBrowser import formats follow that project (MIT, Copyright (c) 2026 Orlando Liu and Moltskin contributors).

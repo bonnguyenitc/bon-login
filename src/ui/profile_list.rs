@@ -607,7 +607,9 @@ pub fn render_profile_table(
                             .child(drawer_row("Browser", prof.brand.as_cli_str().to_string()))
                             .child(reseed_drawer_row(
                                 "Version",
-                                prof.brand.version_for_seed(prof.seed).to_string(),
+                                crate::kernel::moltskin_version(&prof.kernel)
+                                    .unwrap_or_else(|| prof.brand.version_for_seed(prof.seed))
+                                    .to_string(),
                                 flash_seed,
                             ))
                             .child(reseed_drawer_row(
@@ -939,6 +941,8 @@ fn build_profile_popup_menu(
     let pid_focus = profile_id.clone();
     let app_type = app_entity.clone();
     let pid_type = profile_id.clone();
+    let app_fill = app_entity.clone();
+    let pid_fill = profile_id.clone();
     let app_shot = app_entity.clone();
     let pid_shot = profile_id.clone();
     let app_rot = app_entity.clone();
@@ -987,7 +991,7 @@ fn build_profile_popup_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1002e2}   Bookmarks, Tags & 2FA")).on_click(move |_, window, cx| {
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1002e2}   Bookmarks, Tags, 2FA & Logins")).on_click(move |_, window, cx| {
                 let pid = pid_meta.clone();
                 app_meta.update(cx, |app, cx| {
                     app.open_quick_meta_modal(Some(pid), window, cx);
@@ -1020,6 +1024,15 @@ fn build_profile_popup_menu(
                 .on_click(move |_, _, cx| {
                     app_type.update(cx, |app, cx| {
                         app.type_clipboard_as_human(&pid_type, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1003a0}   Autofill Saved Login"))
+                .disabled(!is_running)
+                .on_click(move |_, _, cx| {
+                    app_fill.update(cx, |app, cx| {
+                        app.autofill_saved_login(&pid_fill, None, cx);
                     });
                 }),
         )

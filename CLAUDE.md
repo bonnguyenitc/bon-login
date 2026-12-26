@@ -36,6 +36,8 @@ Agents working in this repository MUST proactively use the 12 TypeSafe Jev MCP j
      - **KHÔNG nhúng `jev-ultrafast` vào lõi:** Vì `jev-ultrafast` gọi `Emulation.setDeviceMetricsOverride` và tiêm `window.__jevFast` vào Main World, làm hỏng vân tay Viewport/DOM trên BrowserScan/CreepJS.
    - **Dylib cửa sổ macOS (`build.rs`):** thông báo gửi tới dylib định danh browser bằng UUID trong `ws_url`, không bằng cổng (cổng công bố là của `cdp_guard`).
    - **Ghim an toàn cho tài khoản:** lần mở thành công đầu tiên ghim `kernel` và `home_country` của profile (`Database::pin_after_launch`). Không bao giờ tự nâng kernel của profile đã có lịch sử; proxy đổi quốc gia thì chặn trước khi spawn Chromium.
+   - **Kernel Moltskin (`moltskin-*`, Chromium 159):** chỉ dùng khi profile tự chọn, 148 vẫn là mặc định. Cờ của nó khác adryfish và chỉ được sinh trong `kernel::adapt_args`; kernel này chỉ hỗ trợ brand Chrome.
+   - **Saved logins (`src/vault.rs`):** mật khẩu mã hóa AES-GCM, khóa nằm trong Keychain/DPAPI. Autofill chọn login theo host của trang đang mở, không theo tham số người gọi; không lệnh, API hay file export nào được trả mật khẩu ra ngoài.
    - **Extension:** CRX tải từ store phải qua `verify_crx3(.., true)` (chữ ký chủ sở hữu + Chrome Web Store).
    - **MCP (`src/mcp.rs`):** mỗi tool là một lệnh CLI, mỗi lần gọi chỉ một profile; không mở tool xóa dữ liệu hay xuất bí mật.
 3. **Giải quyết triệt để 6 "Bẫy" thực tế của `adryfish/fingerprint-chromium` ngay trong nhân Rust:**
@@ -150,6 +152,8 @@ bon-login/
     ├── db.rs                  # Deep Workspace module (SQLite 5 bảng + sidecars theo root_dir cô lập test)
     ├── platform.rs            # Khác biệt macOS / Windows (Win32 FFI, zip, file dialog)
     ├── kernel.rs              # Kernel adryfish + kernel người dùng tự thêm, ghim theo profile, kiểm SHA-256
+    ├── vault.rs               # Login website theo profile, mật khẩu mã hóa (bảng `profile_accounts`)
+    ├── import.rs              # Đọc CSV/TSV/XLSX/AdsPower TXT thành bảng để tạo profile hàng loạt
     ├── schedule.rs            # Lịch chạy flow (bảng `schedules`, claim nguyên tử)
     ├── mcp.rs                 # MCP server stdio, mỗi tool gọi một lệnh CLI
     ├── proxy_tunnel.rs        # Tokio local HTTP proxy -> Upstream HTTP/SOCKS5 (ATYP 0x03, JoinSet)

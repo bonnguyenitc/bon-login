@@ -293,7 +293,7 @@ impl Render for BonLoginApp {
                                             .loading_icon(IconName::RefreshCw)
                                             .loading(installing)
                                             .on_click(cx.listener(|app, _, _, cx| {
-                                                app.install_kernel_opts(true, cx);
+                                                app.install_kernel_opts(true, None, cx);
                                             }))
                                     }))
                             }),
@@ -408,6 +408,16 @@ impl Render for BonLoginApp {
                                                 app.toggle_http_api_server(cx);
                                             }))
                                     })
+                                    .children(self.http_api_engine.is_some().then(|| {
+                                        let on = self.adspower_api_task.is_some();
+                                        Button::new("top-toggle-adspower-api")
+                                            .with_variant(BonTheme::toggle_pill(cx, on))
+                                            .small()
+                                            .label(if on { "AdsPower :50325" } else { "AdsPower port" })
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                app.toggle_adspower_port(cx);
+                                            }))
+                                    }))
                                     .child(
                                         Button::new("top-copy-mcp")
                                             .with_variant(BonTheme::row_action(cx))
@@ -608,7 +618,7 @@ impl Render for BonLoginApp {
                                                                 )
                                                                 .item(
                                                                     PopupMenuItem::new(
-                                                                        crate::ui::theme::sf_label("\u{10023b}   Import CSV…"),
+                                                                        crate::ui::theme::sf_label("\u{10023b}   Import CSV, XLSX, AdsPower…"),
                                                                     )
                                                                     .on_click(
                                                                         move |_, window, cx| {
@@ -1196,6 +1206,7 @@ impl Render for BonLoginApp {
                                     &self.cached_proxy_group_counts,
                                     &self.saved_proxies,
                                     &self.tag_choices(),
+                                    self.installing_kernel,
                                     cx,
                                 )
                                 .into_any_element()

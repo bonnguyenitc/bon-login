@@ -36,6 +36,10 @@ _Avoid_: Plugin, add-on
 An installed browser engine build. A profile is pinned to one on its first launch and never moves to another by itself.
 _Avoid_: Engine version, browser
 
+**SiteAccount**:
+A website login saved in one profile, with its password encrypted. Autofill uses it only on that website.
+_Avoid_: Credential, password entry
+
 **CountryLock**:
 The exit country a profile is tied to. A launch through a proxy that exits elsewhere is blocked before the browser starts.
 _Avoid_: Geo lock, region

@@ -1259,8 +1259,12 @@ pub(crate) async fn launch_profile_with_kernel_in(
     ensure_profile_bookmarks(profile, &user_data_dir);
     let _ = write_profile_preflight_card(profile, &user_data_dir, newly_resolved_geo.as_ref());
     let ext_dirs = discover_unpacked_extensions_in(root_dir);
-    let args = adapt_args(
+    let exit_ip = newly_resolved_geo.as_ref().filter(|_| profile.proxy.is_some()).map(|g| g.ip.as_str());
+    let (args, tz_env) = adapt_args(
         engine,
+        kernel_label.as_deref().unwrap_or_default(),
+        profile,
+        exit_ip,
         build_chromium_args_with_extensions(
             profile,
             local_proxy_port,
@@ -1268,7 +1272,7 @@ pub(crate) async fn launch_profile_with_kernel_in(
             newly_resolved_geo.as_ref(),
             &ext_dirs,
         ),
-    );
+    )?;
 
     struct SpawnedChildGuard {
         child: Option<Child>,
@@ -1296,6 +1300,9 @@ pub(crate) async fn launch_profile_with_kernel_in(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(tz) = tz_env {
+        cmd.env("TZ", tz);
+    }
     #[cfg(target_os = "macos")]
     if let Some(ref dylib) = winbounds_dylib {
         cmd.env("DYLD_INSERT_LIBRARIES", dylib);
@@ -2339,25 +2346,37 @@ pub fn cdp_focus_window_in(
 /// page-target CDP `Input.dispatchKeyEvent` (no `Runtime.enable` or clipboard paste event),
 /// with US-layout `code`/key codes, per-key hold and the profile's typing rhythm.
 pub fn cdp_type_as_human(cdp_port: u16, text: &str, seed: u32) -> Result<usize> {
-    let text: String = text.chars().filter(|c| *c != '\r').collect();
-    if text.is_empty() {
+    if text.chars().all(|c| c == '\r') {
         return Ok(0);
     }
-    let session = std::time::SystemTime::now()
+    let (_, mut cdp) = CdpClient::connect_first_page(cdp_port)?;
+    type_as_human(&mut cdp, text, seed)
+}
+
+fn human_session() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let (_, mut cdp) = CdpClient::connect_first_page(cdp_port)?;
+        .unwrap_or(0)
+}
+
+fn type_as_human(cdp: &mut CdpClient, text: &str, seed: u32) -> Result<usize> {
+    let text: String = text.chars().filter(|c| *c != '\r').collect();
     let mut typed = 0usize;
-    for (ch, (gap, hold)) in text.chars().zip(crate::human::keystroke_timing(seed, session, &text)) {
+    for (ch, (gap, hold)) in text.chars().zip(crate::human::keystroke_timing(seed, human_session(), &text)) {
         std::thread::sleep(Duration::from_millis(gap));
         let s = ch.to_string();
         let (down, key, code, vk, shift) = match (ch, crate::human::us_key(ch)) {
             ('\n', _) => ("rawKeyDown", "Enter".to_string(), "Enter".to_string(), 13, false),
+            ('\u{8}', _) => ("rawKeyDown", "Backspace".to_string(), "Backspace".to_string(), 8, false),
             (_, Some((code, vk, shift))) => ("keyDown", s.clone(), code, vk, shift),
             (_, None) => ("keyDown", s.clone(), String::new(), 0, false),
         };
-        let text_field = if ch == '\n' { "\r".to_string() } else { s };
+        let text_field = match ch {
+            '\n' => "\r".to_string(),
+            '\u{8}' => String::new(),
+            _ => s,
+        };
         let modifiers = if shift { 8 } else { 0 };
         cdp.call(
             "Input.dispatchKeyEvent",
@@ -2378,6 +2397,108 @@ pub fn cdp_type_as_human(cdp_port: u16, text: &str, seed: u32) -> Result<usize> 
         typed += 1;
     }
     Ok(typed)
+}
+
+/// Finds the visible login fields and keeps them in the isolated world, which the page cannot see.
+// shortcut: top document only. Logins inside an iframe or a closed shadow root need `bon-login agent`.
+const FIND_LOGIN_FIELDS_JS: &str = r#"(() => {
+  const inputs = Array.from(document.querySelectorAll('input')).filter((el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4 && !el.disabled && !el.readOnly &&
+      el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  });
+  const ac = (el) => (el.getAttribute('autocomplete') || '').toLowerCase();
+  const hint = (el) => [el.name, el.id, el.placeholder, el.getAttribute('aria-label'), ac(el)].join(' ').toLowerCase();
+  const isText = (el) => ['text', 'email', 'tel', 'number'].includes(el.type) || (el.type === 'password' && ac(el) === 'one-time-code');
+  const otp = inputs.find((el) => isText(el) &&
+    (ac(el) === 'one-time-code' || /\b(otp|totp|2fa|mfa)\b|two.?factor|(verification|auth|security|login|approvals).?code/.test(hint(el))));
+  const pass = inputs.find((el) => el.type === 'password' && el !== otp && ac(el) !== 'new-password');
+  const texts = inputs.filter((el) => isText(el) && el !== otp && !/search/.test(hint(el)));
+  const named = texts.filter((el) => el.type === 'email' || /user|e-?mail|login|phone|account|identifier/.test(hint(el)));
+  const before = pass ? texts.filter((el) => el.form === pass.form && (el.compareDocumentPosition(pass) & 4)) : [];
+  const user = before.filter((el) => named.includes(el)).pop() || before.pop() || (pass ? null : named[0]);
+  globalThis.__bonLogin = { user, pass, otp };
+  const value = (el) => el ? { has: el.value.length, value: el === user ? el.value : '' } : null;
+  return JSON.stringify({ host: location.hostname, secure: isSecureContext && location.protocol !== 'file:',
+    user: value(user), pass: value(pass), otp: value(otp) });
+})()"#;
+
+/// Fills the saved login into the open page with real mouse and key input: username, password and, when
+/// the page asks for it, the 2FA code. The page's own host decides which login is used, never the caller.
+/// Returns the host and the fields that were filled.
+pub fn cdp_autofill_login(
+    db: &crate::db::Database,
+    profile: &Profile,
+    cdp_port: u16,
+    username: Option<&str>,
+    submit: bool,
+) -> Result<serde_json::Value> {
+    let (target_id, mut cdp) = CdpClient::connect_first_page(cdp_port)?;
+    let mut ctx = None;
+    let raw = cdp.eval_in_isolated_world(&target_id, &mut ctx, FIND_LOGIN_FIELDS_JS)?;
+    let page: serde_json::Value = serde_json::from_str(&raw)?;
+    let host = page["host"].as_str().unwrap_or("").to_string();
+    if !page["secure"].as_bool().unwrap_or(false) {
+        bail!("The open page is not a secure (https) website, so no login was filled");
+    }
+    let cred = db.credential_for_host(&profile.id, &host, username)?;
+    let code = profile.current_totp().map(|(code, _)| code);
+    let fields = [
+        ("user", "username", Some(cred.username.as_str())),
+        ("pass", "password", Some(cred.password.as_str())),
+        ("otp", "2fa", code.as_deref()),
+    ];
+    let mut filled = Vec::new();
+    let mut pointer = (40, 40);
+    for (key, label, text) in fields {
+        let (Some(text), false) = (text, page[key].is_null()) else { continue };
+        if key == "user" && page[key]["value"].as_str() == Some(text) {
+            continue;
+        }
+        let session = human_session();
+        let spot = cdp.eval_in_isolated_world(
+            &target_id,
+            &mut ctx,
+            &format!(
+                "(() => {{ const el = __bonLogin.{key}; let r = el.getBoundingClientRect(); \
+                 if (r.top < 0 || r.bottom > innerHeight) {{ el.scrollIntoView({{ block: 'center' }}); r = el.getBoundingClientRect(); }} \
+                 return JSON.stringify([r.x, r.y, r.width, r.height, innerWidth, innerHeight]); }})()"
+            ),
+        )?;
+        let Ok([x, y, w, h, vw, vh]) = serde_json::from_str::<[f64; 6]>(&spot) else {
+            bail!("The page changed while the login was being filled. Filled so far: {filled:?}");
+        };
+        let (px, py) = crate::human::aim_point(profile.seed, session, x, y, w, h);
+        let to = (px.round() as i32, py.round() as i32);
+        play_human_steps(&mut cdp, &crate::human::click_steps(profile.seed, session, pointer, to, vw as i32, vh as i32))?;
+        pointer = to;
+        // Checked right before typing: a redirect or a script moving the focus must not receive the secret.
+        let ready = cdp.eval_in_isolated_world(
+            &target_id,
+            &mut ctx,
+            &format!(
+                "(() => {{ const el = __bonLogin.{key}; if (location.hostname !== {} || document.activeElement !== el) return 'no'; \
+                 if (el.value) el.select(); return el.value ? 'clear' : 'ok'; }})()",
+                serde_json::json!(host)
+            ),
+        )?;
+        match ready.as_str() {
+            "ok" => {}
+            "clear" => {
+                type_as_human(&mut cdp, "\u{8}", profile.seed)?;
+            }
+            _ => bail!("The {label} field did not take the focus, so typing stopped. Filled so far: {filled:?}"),
+        }
+        type_as_human(&mut cdp, text, profile.seed)?;
+        filled.push(label);
+    }
+    if filled.is_empty() && !submit {
+        bail!("No empty login field was found on {host}");
+    }
+    if submit {
+        type_as_human(&mut cdp, "\n", profile.seed)?;
+    }
+    Ok(serde_json::json!({"ok": true, "short_id": profile.short_id(), "host": host, "filled": filled, "submitted": submit}))
 }
 
 /// Reads `<user_data_dir>/Default/Bookmarks` into `(Name, URL)` pairs (empty if no bookmarks yet).
@@ -5400,7 +5521,7 @@ mod tests {
             "",
         ));
         assert_eq!(code_rot_502, 502);
-        assert_eq!(crate::control::CONTROL_HTTP_ENDPOINTS.len(), 20);
+        assert_eq!(crate::control::CONTROL_HTTP_ENDPOINTS.len(), 22);
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"GET /flows"));
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"POST /profiles/:id/totp"));
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"POST /profiles/:id/screenshot"));

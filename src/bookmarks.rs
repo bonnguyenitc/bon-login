@@ -189,7 +189,7 @@ pub fn ensure_profile_bookmarks(profile: &Profile, user_data_dir: &Path) {
 
     let badge_name = profile.window_badge_label();
     let (_, _, skcolor) = Profile::accent_color_for_seed(profile.seed);
-    let avatar_idx = 26 + ((profile.seed as usize) % 29);
+    let avatar_idx = avatar_index_for_seed(profile.seed);
 
     let pref_path = def_dir.join("Preferences");
     // Unreadable existing files are left alone rather than replaced with `{}` (would wipe all settings).
@@ -232,6 +232,15 @@ pub fn ensure_profile_bookmarks(profile: &Profile, user_data_dir: &Path) {
     def_info["profile_highlight_color"] = serde_json::json!(skcolor);
     def_info["default_avatar_fill_color"] = serde_json::json!(skcolor);
     let _ = write_chromium_json(&local_state_path, &local_state);
+}
+
+/// Chromium's built-in avatars 27..=55. Number 26 is its "signed out" placeholder: Chromium 148 aborts at
+/// startup when a profile with its own colour uses it.
+fn avatar_index_for_seed(seed: u32) -> usize {
+    match seed as usize % 29 {
+        0 => 55,
+        n => 26 + n,
+    }
 }
 
 /// serde_json's `value[key] = ..` panics when an existing key holds a non-object, which a restored archive can contain.
@@ -453,6 +462,12 @@ pub fn write_profile_preflight_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_seed_gets_the_avatar_that_crashes_chromium() {
+        assert_eq!(avatar_index_for_seed(538_899_779), 55);
+        assert!((0..58).all(|s| (27..=55).contains(&avatar_index_for_seed(s))));
+    }
 
     #[test]
     fn corrupt_bookmarks_file_is_never_overwritten() {

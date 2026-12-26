@@ -193,18 +193,19 @@ impl BrowserBrand {
     }
 
     /// Matches `GetUserAgentInternal()` in `adryfish/fingerprint-chromium` 148 (`002-user-agent-fingerprint.patch`).
-    pub fn user_agent_for(&self, os: PlatformType) -> String {
+    pub fn user_agent_for(&self, os: PlatformType, kernel_pin: &str) -> String {
         let plat = match os {
             PlatformType::Windows => "Windows NT 10.0; Win64; x64",
             PlatformType::MacOS => "Macintosh; Intel Mac OS X 10_15_7",
             PlatformType::Linux => "X11; Linux x86_64",
         };
+        let major = crate::kernel::moltskin_version(kernel_pin).and_then(|v| v.split('.').next()).unwrap_or("148");
         let suffix = match self {
             Self::Edge => " Edg/148.0.0.0",
             _ => "",
         };
         format!(
-            "Mozilla/5.0 ({plat}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36{suffix}"
+            "Mozilla/5.0 ({plat}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36{suffix}"
         )
     }
 
@@ -276,6 +277,7 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    #[cfg(test)]
     pub fn parse_flexible(raw: &str) -> anyhow::Result<Option<Self>> {
         Self::parse_with_default_protocol(raw, ProxyProtocol::Http)
     }
@@ -287,11 +289,48 @@ impl ProxyConfig {
         Ok(Self::parse_with_optional_name(raw, default_protocol)?.map(|(cfg, _)| cfg))
     }
 
+    /// The test command proxy vendors show: `curl -x host:port -U user:pass https://...`.
+    fn parse_curl_command(raw: &str) -> anyhow::Result<Self> {
+        let (mut proxy, mut user, mut protocol) = (None, None, ProxyProtocol::Http);
+        let mut words = crate::flows::split_shell_words(raw).into_iter();
+        while let Some(w) = words.next() {
+            let (flag, inline) = match w.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+                _ if w.starts_with("-x") || w.starts_with("-U") => {
+                    (&w[..2], Some(w[2..].to_string()).filter(|v| !v.is_empty()))
+                }
+                _ => (w.as_str(), None),
+            };
+            let slot = match flag {
+                "-x" | "--proxy" => &mut proxy,
+                "--socks5" | "--socks5-hostname" => {
+                    protocol = ProxyProtocol::Socks5;
+                    &mut proxy
+                }
+                "-U" | "--proxy-user" => &mut user,
+                _ => continue,
+            };
+            *slot = inline.or_else(|| words.next());
+        }
+        let proxy = proxy.ok_or_else(|| anyhow::anyhow!("This curl command has no proxy (-x host:port)"))?;
+        let mut cfg = Self::parse_with_default_protocol(&proxy, protocol)?
+            .ok_or_else(|| anyhow::anyhow!("This curl command has an empty proxy"))?;
+        if let Some(user) = user {
+            let (u, p) = user.split_once(':').unwrap_or((&user, ""));
+            cfg.username = Some(u.to_string()).filter(|v| !v.is_empty());
+            cfg.password = Some(p.to_string()).filter(|v| !v.is_empty());
+        }
+        Ok(cfg)
+    }
+
     /// Parses GenLogin 3.0 proxy format (`type:host:port:login:password:name`, `protocol://host:port:user:pass`, `user:pass@host:port`, `host:port`).
     pub fn parse_with_optional_name(
         raw: &str,
         default_protocol: ProxyProtocol,
     ) -> anyhow::Result<Option<(Self, Option<String>)>> {
+        if raw.trim_start().starts_with("curl ") {
+            return Self::parse_curl_command(raw).map(|cfg| Some((cfg, None)));
+        }
         let (s_part, tail_part) = raw.split_once('|').unwrap_or((raw, ""));
         let s = s_part.trim();
         if s.is_empty() {
@@ -1948,6 +1987,15 @@ mod tests {
         assert_eq!(GeoInfo::locale_for_country("MX").1, "es-MX,es,en-US;q=0.9,en;q=0.8");
         assert_eq!(GeoInfo::locale_for_country("GB").1, "en-GB,en-US;q=0.9,en;q=0.8");
         assert_eq!(GeoInfo::locale_for_country("ZZ").1, "en-US,en;q=0.9");
+
+        let curl = |raw: &str| ProxyConfig::parse_flexible(raw).unwrap().unwrap();
+        let c = curl(r#"curl -U "user-us:p|a@ss" -x "isp.example.com:10001" "https://ip.example.com/json?a=b""#);
+        assert_eq!((c.protocol, c.host.as_str(), c.port), (ProxyProtocol::Http, "isp.example.com", 10001));
+        assert_eq!((c.username.as_deref(), c.password.as_deref()), (Some("user-us"), Some("p|a@ss")));
+        let c = curl("curl --socks5-hostname=1.2.3.4:1080 --proxy-user u:p https://x.io");
+        assert_eq!((c.protocol, c.port, c.password.as_deref()), (ProxyProtocol::Socks5, 1080, Some("p")));
+        assert_eq!(curl("curl -x http://u:p@1.2.3.4:80 https://x.io").username.as_deref(), Some("u"));
+        assert!(ProxyConfig::parse_flexible("curl https://x.io").is_err());
 
         // Editing a proxy must round-trip a ':' in the password and a bare IPv6 host.
         let rt = ProxyConfig::parse_flexible(&p2.to_editable_string()).unwrap().unwrap();

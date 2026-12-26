@@ -2852,6 +2852,10 @@ impl BonLoginApp {
     pub fn toggle_http_api_server(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.http_api_task.take() {
             handle.abort();
+            if let Some(ads) = self.adspower_api_task.take() {
+                ads.abort();
+            }
+            self.http_api_engine = None;
             self.http_api_port = None;
             self.banner_message = Some("Stopped Local HTTP Control API".to_string());
             cx.notify();
@@ -2880,6 +2884,7 @@ impl BonLoginApp {
                 let _ = mut_tx.send(());
             }),
         );
+        self.http_api_engine = Some(engine.clone());
         let tokio_handle = self.tokio_handle.clone();
         let join_handle = tokio_handle.spawn(async move {
             let listener = tokio::net::TcpListener::from_std(std_listener)?;
@@ -2925,6 +2930,32 @@ impl BonLoginApp {
             "Local HTTP API online at http://127.0.0.1:{port} (copied URL)"
         ));
         cx.notify();
+    }
+
+    /// Serves the Local API on AdsPower's port too, for scripts that cannot change the address.
+    pub fn toggle_adspower_port(&mut self, cx: &mut Context<Self>) {
+        const ADSPOWER_PORT: u16 = 50325;
+        cx.notify();
+        if let Some(task) = self.adspower_api_task.take() {
+            task.abort();
+            self.banner_message = Some(format!("Closed port {ADSPOWER_PORT}"));
+            return;
+        }
+        let Some(engine) = self.http_api_engine.clone() else { return };
+        let bound = std::net::TcpListener::bind(("127.0.0.1", ADSPOWER_PORT)).and_then(|l| {
+            l.set_nonblocking(true)?;
+            Ok(l)
+        });
+        self.banner_message = Some(match bound {
+            Ok(l) => {
+                let task = self.tokio_handle.spawn(async move {
+                    crate::control::serve_control_http_with_engine(tokio::net::TcpListener::from_std(l)?, engine).await
+                });
+                self.adspower_api_task = Some(task.abort_handle());
+                format!("AdsPower scripts can now use http://local.adspower.net:{ADSPOWER_PORT}")
+            }
+            Err(e) => format!("Port {ADSPOWER_PORT} is busy (is AdsPower open?): {e}"),
+        });
     }
 
     pub fn arrange_presets_for_monitor(
@@ -3330,6 +3361,78 @@ impl BonLoginApp {
         .detach();
     }
 
+    /// `username` picks one of several logins saved for the open site.
+    pub fn autofill_saved_login(&mut self, profile_id: &str, username: Option<String>, cx: &mut Context<Self>) {
+        let Some(prof) = self.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            return;
+        };
+        let Some(ProfileStatus::Running(info)) = self.statuses.get(profile_id).cloned() else {
+            self.banner_message = Some("Start the profile and open the login page first".to_string());
+            cx.notify();
+            return;
+        };
+        self.banner_message = Some(format!("Typing the saved login into '{}'...", prof.name));
+        cx.notify();
+        let root_dir = self.workspace_root.clone();
+        let tokio_handle = self.tokio_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = tokio_handle
+                .spawn_blocking(move || {
+                    let db = crate::db::Database::open_at(&root_dir)?;
+                    crate::launcher::cdp_autofill_login(&db, &prof, info.cdp_port, username.as_deref(), false)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("Join error: {e}")));
+            let _ = this.update(cx, |app, cx| {
+                app.banner_message = Some(match res {
+                    Ok(r) => format!("Filled {} on {}", r["filled"], r["host"]).replace('"', ""),
+                    Err(e) => format!("Autofill stopped: {e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs `change` on the logins of the profile open in the Quick Meta window, then reloads them there.
+    pub fn change_quick_meta_logins(
+        &mut self,
+        change: impl FnOnce(&crate::db::Database, &str) -> anyhow::Result<()> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ActivePopupModal::QuickMeta(QuickMetaModalState { profile_id: Some(pid), .. })) = &self.popup_modal else {
+            return;
+        };
+        let (pid, db, tokio_handle) = (pid.clone(), self.db.clone(), self.tokio_handle.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let target = pid.clone();
+            // Off the UI thread: the first save asks the system for the encryption key.
+            let res = tokio_handle
+                .spawn_blocking(move || {
+                    let db = db.lock().map_err(|_| anyhow::anyhow!("DB lock error"))?;
+                    change(&db, &target)?;
+                    db.list_accounts(&target)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("Join error: {e}")));
+            let _ = this.update_in(cx, |app, window, cx| {
+                match (res, app.popup_modal.as_mut()) {
+                    (Ok(logins), Some(ActivePopupModal::QuickMeta(m))) if m.profile_id.as_ref() == Some(&pid) => {
+                        m.logins = logins;
+                        for input in [&m.login_user_input, &m.login_pass_input] {
+                            input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                    }
+                    (Err(e), _) => app.banner_message = Some(format!("Saved logins not changed: {e}")),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn focus_profile_browser(&mut self, profile_id: &str, cx: &mut Context<Self>) {
         let Some(prof) = self.profiles.iter().find(|p| p.id == profile_id).cloned() else {
             return;
@@ -3398,6 +3501,10 @@ impl BonLoginApp {
         let bm_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("URL (e.g. seller.tiktok.com)")
         });
+        let logins = profile_id
+            .as_ref()
+            .and_then(|pid| self.db.lock().ok()?.list_accounts(pid).ok())
+            .unwrap_or_default();
         self.popup_modal = Some(ActivePopupModal::QuickMeta(QuickMetaModalState {
             profile_id,
             tags,
@@ -3407,6 +3514,10 @@ impl BonLoginApp {
             bookmarks,
             bm_name_input,
             bm_url_input,
+            logins,
+            login_site_input: cx.new(|cx| InputState::new(window, cx).placeholder("facebook.com")),
+            login_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("Username or email")),
+            login_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true)),
         }));
         cx.notify();
     }
@@ -3735,31 +3846,37 @@ impl BonLoginApp {
         let db = self.db.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_handle
-                .spawn_blocking(move || -> anyhow::Result<Option<(String, usize)>> {
+                .spawn_blocking(move || -> anyhow::Result<Option<(String, crate::import::ImportReport)>> {
                     let Some(path_str) =
-                        crate::platform::choose_file_blocking("Choose Profiles CSV/TSV File", &[])
+                        crate::platform::choose_file_blocking("Choose a CSV, TSV, XLSX or AdsPower TXT file", &[])
                     else {
                         return Ok(None);
                     };
-                    let raw = std::fs::read_to_string(&path_str)?;
+                    let rows = crate::import::read_table(std::path::Path::new(&path_str))?;
                     let count = db
                         .lock()
                         .map_err(|_| anyhow::anyhow!("DB lock error"))?
-                        .import_profiles_csv(&raw)?;
+                        .import_profiles_table(rows)?;
                     Ok(Some((path_str, count)))
                 })
                 .await
                 .unwrap_or(Ok(None));
             let _ = this.update(cx, |app, cx| {
                 match res {
-                    Ok(Some((path_str, count))) => {
+                    Ok(Some((path_str, r))) => {
                         app.reload_profiles();
-                        app.banner_message =
-                            Some(format!("Imported {count} profile(s) from {path_str}"));
+                        let skipped = match r.logins_without_site {
+                            0 => String::new(),
+                            n => format!(". {n} password(s) skipped: the table has no website for them"),
+                        };
+                        app.banner_message = Some(format!(
+                            "Imported {} profile(s), {} login(s), {} cookie set(s) from {path_str}{skipped}",
+                            r.imported, r.saved_logins, r.with_cookies
+                        ));
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        app.banner_message = Some(format!("CSV import failed: {e}"));
+                        app.banner_message = Some(format!("Import failed: {e:#}"));
                     }
                 }
                 cx.notify();
@@ -5043,18 +5160,18 @@ impl BonLoginApp {
 
 
     pub fn install_kernel(&mut self, cx: &mut Context<Self>) {
-        self.install_kernel_opts(false, cx);
+        self.install_kernel_opts(false, None, cx);
     }
 
-    pub fn install_kernel_opts(&mut self, force: bool, cx: &mut Context<Self>) {
+    pub fn install_kernel_opts(&mut self, force: bool, version: Option<&'static str>, cx: &mut Context<Self>) {
         if self.installing_kernel {
             return;
         }
         self.installing_kernel = true;
         self.banner_message = Some(
             format!(
-                "Downloading & installing fingerprint-chromium {} (~140-190MB)...",
-                crate::kernel::installable_versions()[0]
+                "Downloading & installing Chromium {} (~140-200MB)...",
+                version.unwrap_or(crate::kernel::installable_versions()[0])
             ),
         );
         cx.notify();
@@ -5062,7 +5179,7 @@ impl BonLoginApp {
         let tokio_handle = self.tokio_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = tokio_handle
-                .spawn_blocking(move || crate::launcher::install_adryfish_kernel_blocking_opts(force, None))
+                .spawn_blocking(move || crate::launcher::install_kernel_blocking(force, version))
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("Kernel install join error: {e}")));
 
@@ -5074,7 +5191,15 @@ impl BonLoginApp {
                             "Kernel installed & unquarantined: {}",
                             info.path.display()
                         ));
-                        app.kernel_info = Some(info);
+                        if let Some(m) = app.modal.as_mut()
+                            && !m.kernels.contains(&info.version_label)
+                        {
+                            m.kernels.push(info.version_label.clone());
+                        }
+                        // An extra version does not change the one new profiles start on.
+                        if version.is_none() {
+                            app.kernel_info = Some(info);
+                        }
                     }
                     Err(e) => {
                         app.banner_message = Some(format!("Kernel install failed: {e}"));
