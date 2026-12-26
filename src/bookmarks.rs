@@ -197,11 +197,15 @@ pub fn ensure_profile_bookmarks(profile: &Profile, user_data_dir: &Path) {
         return;
     };
     let mut prefs = prefs.filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
-    ensure_objects(&mut prefs, &["bookmark_bar", "profile", "browser"]);
+    ensure_objects(&mut prefs, &["bookmark_bar", "profile", "browser", "session"]);
     prefs["bookmark_bar"]["show_on_all_tabs"] = serde_json::Value::Bool(true);
     prefs["profile"]["name"] = serde_json::Value::String(badge_name.clone());
     prefs["profile"]["is_using_default_name"] = serde_json::Value::Bool(false);
     prefs["profile"]["avatar_index"] = serde_json::json!(avatar_idx);
+    // 5 = open New Tab/startup URLs, not "continue where you left off"; a clean exit_type hides the "Restore pages?" bubble after SIGTERM/kill.
+    prefs["session"]["restore_on_startup"] = serde_json::json!(5);
+    prefs["profile"]["exit_type"] = serde_json::Value::String("Normal".to_string());
+    prefs["profile"]["exited_cleanly"] = serde_json::Value::Bool(true);
     prefs["browser"]["theme"] = serde_json::json!({
         "color_variant": 1,
         "user_color2": skcolor
@@ -484,6 +488,9 @@ mod tests {
         ensure_profile_bookmarks(&profile, &dir);
         let prefs = std::fs::read_to_string(dir.join("Default").join("Preferences")).unwrap();
         assert!(prefs.contains("bookmark_bar"));
+        let prefs: serde_json::Value = serde_json::from_str(&prefs).unwrap();
+        assert_eq!(prefs["session"]["restore_on_startup"], 5);
+        assert_eq!(prefs["profile"]["exit_type"], "Normal");
         let _ = std::fs::remove_dir_all(&dir);
 
         let js = js_string_literal("x';location='https://evil/';'</script>");

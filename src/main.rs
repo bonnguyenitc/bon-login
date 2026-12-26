@@ -8,10 +8,21 @@ mod extensions;
 mod flows;
 mod geoip;
 mod human;
+mod kernel;
 mod launcher;
+mod live;
+mod mcp;
 mod models;
+mod platform;
 mod proxy_tunnel;
+mod schedule;
 mod ui;
+
+/// Cmd on macOS, Ctrl elsewhere.
+#[cfg(target_os = "macos")]
+macro_rules! shortcut_modifier { () => { "cmd" } }
+#[cfg(not(target_os = "macos"))]
+macro_rules! shortcut_modifier { () => { "ctrl" } }
 
 use gpui_kit::assets::Assets;
 use gpui_kit::component::input::{Copy, Cut, Escape, Paste, Redo, SelectAll, Undo};
@@ -24,10 +35,12 @@ use crate::ui::{
     ArrangeWindowsAction, BonLoginApp, CloseWindowOrModal, CopyAgentCliSelectedAction,
     DeleteSelectedAction, FocusSearchAction, LaunchOrStopSelectedAction, MinimizeWindow,
     NewProfileAction, OpenFlowsAction, QuickAddAction, QuitApp, RefreshWorkspaceAction,
-    StopAllProfilesAction, SwitchToExtensionsAction, SwitchToProfilesAction, SwitchToProxiesAction,
+    StopAllProfilesAction, SwitchToExtensionsAction, SwitchToLiveAction, SwitchToProfilesAction, SwitchToProxiesAction,
     ToggleDetailDrawerAction, WorkspaceView, ZoomWindow,
 };
 fn main() {
+    #[cfg(windows)]
+    crate::platform::win::keep_std_handles_private();
     if std::env::args_os().nth(1).is_some()
         && let Some(res) = crate::control::try_run_cli()
     {
@@ -44,11 +57,14 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    crate::platform::win::hide_own_console();
     let tokio_rt = crate::control::build_tokio_runtime();
     let tokio_handle = tokio_rt.handle().clone();
     let db = Database::open_default().expect("Failed to open bonlogin.sqlite3");
 
-    let supervisor = RuntimeSupervisor::new_in(db.root_dir());
+    crate::schedule::spawn_runner(db.root_dir().to_path_buf());
+    let supervisor = RuntimeSupervisor::new_in(db.root_dir()).docked();
     let cleanup_supervisor = supervisor.clone();
     let app = gpui_kit::application().with_assets(Assets);
 
@@ -56,7 +72,7 @@ fn main() {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::update(cx, |theme| {
-            theme.font_family = "SF Pro".into();
+            theme.font_family = crate::ui::theme::BonTheme::font_ui().into();
             theme.input = rgb(0x52525b).into();
             theme.ring = rgb(0x0a84ff).into();
             theme.caret = rgb(0x0a84ff).into();
@@ -81,20 +97,21 @@ fn main() {
         .detach();
 
         cx.bind_keys([
-            KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("cmd-w", CloseWindowOrModal, None),
-            KeyBinding::new("cmd-m", MinimizeWindow, None),
-            KeyBinding::new("cmd-n", NewProfileAction, None),
-            KeyBinding::new("cmd-shift-n", QuickAddAction, None),
-            KeyBinding::new("cmd-f", FocusSearchAction, None),
-            KeyBinding::new("cmd-r", RefreshWorkspaceAction, None),
-            KeyBinding::new("cmd-b", ToggleDetailDrawerAction, None),
-            KeyBinding::new("cmd-1", SwitchToProfilesAction, None),
-            KeyBinding::new("cmd-2", SwitchToProxiesAction, None),
-            KeyBinding::new("cmd-3", SwitchToExtensionsAction, None),
-            KeyBinding::new("cmd-l", LaunchOrStopSelectedAction, None),
-            KeyBinding::new("cmd-shift-c", CopyAgentCliSelectedAction, None),
-            KeyBinding::new("cmd-backspace", DeleteSelectedAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-q"), QuitApp, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-w"), CloseWindowOrModal, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-m"), MinimizeWindow, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-n"), NewProfileAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-shift-n"), QuickAddAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-f"), FocusSearchAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-r"), RefreshWorkspaceAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-b"), ToggleDetailDrawerAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-1"), SwitchToProfilesAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-2"), SwitchToProxiesAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-3"), SwitchToExtensionsAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-4"), SwitchToLiveAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-l"), LaunchOrStopSelectedAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-shift-c"), CopyAgentCliSelectedAction, None),
+            KeyBinding::new(concat!(shortcut_modifier!(), "-backspace"), DeleteSelectedAction, None),
             KeyBinding::new("escape", Escape, None),
         ]);
 
@@ -132,6 +149,7 @@ fn main() {
                 MenuItem::action("Profiles", SwitchToProfilesAction),
                 MenuItem::action("Proxies", SwitchToProxiesAction),
                 MenuItem::action("Extensions", SwitchToExtensionsAction),
+                MenuItem::action("Live", SwitchToLiveAction),
                 MenuItem::separator(),
                 MenuItem::action("Agent Flows…", OpenFlowsAction),
                 MenuItem::action("Toggle Inspector Drawer", ToggleDetailDrawerAction),
@@ -159,7 +177,8 @@ fn main() {
             window_min_size: Some(size(px(980.), px(620.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("BonLogin".into()),
-                appears_transparent: true,
+                // Windows draws its own caption buttons only on a regular title bar.
+                appears_transparent: cfg!(target_os = "macos"),
                 traffic_light_position: Some(point(px(16.), px(16.))),
             }),
             window_background: WindowBackgroundAppearance::Blurred,
@@ -175,6 +194,7 @@ fn main() {
         })
         .expect("Failed to open BonLogin window");
 
+        // Actions run while their window is already being updated, so a nested `win_handle.update` fails: defer it.
         cx.on_action(|_: &QuitApp, cx| {
             cx.quit();
         });
@@ -182,9 +202,12 @@ fn main() {
             let win_handle = win_handle;
             let app_entity = app_entity.clone();
             move |_: &CloseWindowOrModal, cx| {
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    app_entity.update(cx, |app, cx| {
-                        app.handle_close_window_or_modal(window, cx);
+                let app_entity = app_entity.clone();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.handle_close_window_or_modal(window, cx);
+                        });
                     });
                 });
             }
@@ -192,16 +215,20 @@ fn main() {
         cx.on_action({
             let win_handle = win_handle;
             move |_: &MinimizeWindow, cx| {
-                let _ = win_handle.update(cx, |_, window, _| {
-                    window.minimize_window();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        window.minimize_window();
+                    });
                 });
             }
         });
         cx.on_action({
             let win_handle = win_handle;
             move |_: &ZoomWindow, cx| {
-                let _ = win_handle.update(cx, |_, window, _| {
-                    window.zoom_window();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        window.zoom_window();
+                    });
                 });
             }
         });
@@ -209,10 +236,13 @@ fn main() {
             let win_handle = win_handle;
             let app_entity = app_entity.clone();
             move |_: &NewProfileAction, cx| {
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    app_entity.update(cx, |app, cx| {
-                        app.popup_modal = None;
-                        app.open_create_modal(window, cx);
+                let app_entity = app_entity.clone();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.popup_modal = None;
+                            app.open_create_modal(window, cx);
+                        });
                     });
                 });
             }
@@ -230,9 +260,12 @@ fn main() {
             let win_handle = win_handle;
             let app_entity = app_entity.clone();
             move |_: &FocusSearchAction, cx| {
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    app_entity.update(cx, |app, cx| {
-                        app.focus_active_search(window, cx);
+                let app_entity = app_entity.clone();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.focus_active_search(window, cx);
+                        });
                     });
                 });
             }
@@ -286,6 +319,16 @@ fn main() {
         });
         cx.on_action({
             let app_entity = app_entity.clone();
+            move |_: &SwitchToLiveAction, cx| {
+                app_entity.update(cx, |app, cx| {
+                    app.popup_modal = None;
+                    app.active_view = WorkspaceView::Live;
+                    cx.notify();
+                });
+            }
+        });
+        cx.on_action({
+            let app_entity = app_entity.clone();
             move |_: &ArrangeWindowsAction, cx| {
                 app_entity.update(cx, |app, cx| {
                     app.popup_modal = Some(crate::ui::ActivePopupModal::ArrangeWindows);
@@ -297,9 +340,12 @@ fn main() {
             let win_handle = win_handle;
             let app_entity = app_entity.clone();
             move |_: &OpenFlowsAction, cx| {
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    app_entity.update(cx, |app, cx| {
-                        app.open_agent_flows_modal(None, window, cx);
+                let app_entity = app_entity.clone();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.open_agent_flows_modal(None, window, cx);
+                        });
                     });
                 });
             }
@@ -332,9 +378,12 @@ fn main() {
             let win_handle = win_handle;
             let app_entity = app_entity.clone();
             move |_: &DeleteSelectedAction, cx| {
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    app_entity.update(cx, |app, cx| {
-                        app.delete_selected(window, cx);
+                let app_entity = app_entity.clone();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.delete_selected(window, cx);
+                        });
                     });
                 });
             }
@@ -343,9 +392,12 @@ fn main() {
             let win_handle = win_handle;
             let app_entity = app_entity.clone();
             move |_: &Escape, cx| {
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    app_entity.update(cx, |app, cx| {
-                        app.handle_escape_shortcut(window, cx);
+                let app_entity = app_entity.clone();
+                cx.defer(move |cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.handle_escape_shortcut(window, cx);
+                        });
                     });
                 });
             }

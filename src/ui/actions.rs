@@ -1318,30 +1318,13 @@ impl BonLoginApp {
             cx.notify();
         }
     }
-    fn choose_macos_file_blocking(prompt: &str, types: &[&str]) -> Option<String> {
-        let type_clause = if types.is_empty() {
-            String::new()
-        } else {
-            let quoted: Vec<String> = types.iter().map(|t| format!("\"{t}\"")).collect();
-            format!(" of type {{{}}}", quoted.join(", "))
-        };
-        let script = format!("POSIX path of (choose file with prompt \"{prompt}\"{type_clause})");
-        std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
     pub fn pick_extension_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tokio_handle = self.tokio_handle.clone();
         let input_entity = self.ext_file_input.clone();
         cx.spawn_in(window, async move |this, cx| {
             let chosen = tokio_handle
                 .spawn_blocking(|| {
-                    Self::choose_macos_file_blocking("Choose Extension File (.CRX or .ZIP)", &[])
+                    crate::platform::choose_file_blocking("Choose Extension File (.CRX or .ZIP)", &[])
                 })
                 .await
                 .ok()
@@ -1374,7 +1357,7 @@ impl BonLoginApp {
             let res = tokio_handle
                 .spawn_blocking(move || {
                     let path_str = if raw_path.is_empty() {
-                        Self::choose_macos_file_blocking(
+                        crate::platform::choose_file_blocking(
                             "Choose Extension File (.CRX or .ZIP)",
                             &[],
                         )
@@ -1706,18 +1689,147 @@ impl BonLoginApp {
         self.cached_group_counts.clone()
     }
 
+    /// Preset tags first, then every custom tag already used by any profile.
+    pub fn tag_choices(&self) -> Vec<String> {
+        let mut out: Vec<String> = Profile::PRESET_TAGS.iter().map(|t| t.to_string()).collect();
+        for t in self.profiles.iter().flat_map(|p| p.tags.iter()) {
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
     pub fn open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default_name = format!("Profile-{:02}", self.profiles.len() + 1);
-        let template = Profile::new_default(default_name, PlatformType::MacOS);
-        self.modal = Some(ProfileModalState::from_profile(
-            &self.workspace_root,
-            &template,
-            false,
-            window,
-            cx,
-        ));
+        let profile = Profile::new_default(default_name, PlatformType::HOST);
+        self.show_create_modal(&profile, window, cx);
+    }
+
+    fn show_create_modal(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let mut modal = ProfileModalState::from_profile(&self.workspace_root, profile, false, window, cx);
+        modal.templates = self.db.lock().map(|db| db.list_templates()).unwrap_or_default();
+        self.modal = Some(modal);
         self.active_view = WorkspaceView::EditProfile;
         cx.notify();
+    }
+
+    pub fn open_create_modal_from_template(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.modal.as_ref().map(|m| m.name_input.read(cx).value().to_string()).unwrap_or_default();
+        let loaded = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database lock poisoned"))
+            .and_then(|db| db.load_template(name));
+        match loaded {
+            Ok(t) => {
+                self.show_create_modal(&Profile::from_template(&t, typed), window, cx);
+                self.banner_message = Some(format!("Applied template '{name}' with a new fingerprint"));
+            }
+            Err(e) => self.banner_message = Some(format!("{e:#}")),
+        }
+        cx.notify();
+    }
+
+    pub fn save_modal_as_template(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let saved = modal.build_profile(cx).and_then(|p| {
+            let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+            let name = db.save_template(&p.name, &p)?;
+            Ok((name, db.list_templates()))
+        });
+        match saved {
+            Ok((name, all)) => {
+                modal.templates = all;
+                self.banner_message = Some(format!("Saved template '{name}' (without proxy, cookies, notes and 2FA)"));
+            }
+            Err(e) => modal.validation_error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn update_extensions_ui(&mut self, cx: &mut Context<Self>) {
+        if self.updating_extensions {
+            return;
+        }
+        self.updating_extensions = true;
+        self.banner_message = Some("Checking the Chrome Web Store for extension updates...".to_string());
+        cx.notify();
+        let (root, exts, tokio) = (self.workspace_root.clone(), self.extensions.clone(), self.tokio_handle.clone());
+        cx.spawn(async move |this, cx| {
+            let res = tokio
+                .spawn(async move { crate::extensions::update_store_extensions_in(&root, exts).await })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("Join error: {e}")));
+            let _ = this.update(cx, |app, cx| {
+                app.updating_extensions = false;
+                for ext in &app.extensions {
+                    crate::ui::workspace_views::invalidate_extension_icon_cache(&ext.id);
+                }
+                app.banner_message = Some(match res {
+                    Err(e) => format!("{e:#}"),
+                    Ok(done) => {
+                        let changed: Vec<String> = done
+                            .iter()
+                            .filter_map(|(n, old, r)| r.as_ref().ok().filter(|new| *new != old).map(|new| format!("{n} {new}")))
+                            .collect();
+                        let failed: Vec<String> =
+                            done.iter().filter_map(|(n, _, r)| r.as_ref().err().map(|e| format!("{n}: {e}"))).collect();
+                        if !failed.is_empty() {
+                            format!("Update failed for {}", failed.join("; "))
+                        } else if changed.is_empty() {
+                            format!("{} extension(s) already up to date", done.len())
+                        } else {
+                            format!("Updated {}", changed.join(", "))
+                        }
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reload_schedules(&mut self) {
+        self.schedules = self.db.lock().ok().and_then(|db| crate::schedule::list(&db).ok()).unwrap_or_default();
+    }
+
+    /// Runs a schedule change, then shows its result or error in the banner.
+    pub fn change_schedule(
+        &mut self,
+        change: impl FnOnce(&crate::db::Database) -> anyhow::Result<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let res = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned")).and_then(|db| change(&db));
+        self.banner_message = Some(res.unwrap_or_else(|e| format!("{e:#}")));
+        self.reload_schedules();
+        cx.notify();
+    }
+
+    pub fn add_schedule_ui(&mut self, cx: &mut Context<Self>) {
+        let Some(ActivePopupModal::AgentFlows(af)) = &self.popup_modal else {
+            return;
+        };
+        let flow = af.save_name_input.read(cx).value().trim().to_string();
+        let spec = af.schedule_input.read(cx).value().trim().to_string();
+        let target = af.target_id.clone().or_else(|| self.selected_profile_id.clone());
+        let Some(target) = target else {
+            self.banner_message = Some("Select a profile first".to_string());
+            cx.notify();
+            return;
+        };
+        self.change_schedule(
+            move |db| {
+                if flow.is_empty() {
+                    anyhow::bail!("Enter the flow name first");
+                }
+                crate::schedule::add(db, &flow, &target, &spec)?;
+                Ok(format!("Scheduled '{flow}' {spec}. It runs while BonLogin is open"))
+            },
+            cx,
+        );
     }
 
     pub fn save_modal_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1832,7 +1944,7 @@ impl BonLoginApp {
         cx.spawn_in(window, async move |this, cx| {
             let loaded = tokio_handle
                 .spawn_blocking(move || -> anyhow::Result<Option<(String, String)>> {
-                    let Some(path_str) = Self::choose_macos_file_blocking(
+                    let Some(path_str) = crate::platform::choose_file_blocking(
                         "Choose Cookie File (.json or .txt)",
                         &[],
                     ) else {
@@ -2158,6 +2270,16 @@ impl BonLoginApp {
             .expired_at
             .map(crate::models::format_unix_dd_mm_yyyy)
             .unwrap_or_default();
+        let conn_val = {
+            let mut c = sp.config.clone();
+            c.change_ip_url = None;
+            c.to_editable_string()
+        };
+        let conn_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("host:port:user:pass or socks5://user:pass@host:port")
+                .default_value(conn_val)
+        });
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Proxy name")
@@ -2177,6 +2299,7 @@ impl BonLoginApp {
             proxy_id: sp.id,
             selected_tag: sp.group_tag,
             name_input,
+            conn_input,
             rotate_input,
             expire_input,
         }));
@@ -2195,6 +2318,23 @@ impl BonLoginApp {
         else {
             self.popup_modal = None;
             return;
+        };
+        let conn_raw = em.conn_input.read(cx).value().trim().to_string();
+        let next_conn = match crate::models::ProxyConfig::parse_with_default_protocol(
+            &conn_raw,
+            sp.config.protocol,
+        ) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                self.banner_message = Some("Proxy must not be empty".to_string());
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.banner_message = Some(format!("Invalid proxy: {e}"));
+                cx.notify();
+                return;
+            }
         };
         let rot_raw = em.rotate_input.read(cx).value().trim().to_string();
         let next_rot = if rot_raw.is_empty()
@@ -2224,6 +2364,21 @@ impl BonLoginApp {
             sp.name = new_name;
         }
         sp.group_tag = em.selected_tag.trim().to_string();
+        let c = &sp.config;
+        if (next_conn.protocol, &next_conn.host, next_conn.port, &next_conn.username, &next_conn.password)
+            != (c.protocol, &c.host, c.port, &c.username, &c.password)
+        {
+            if let Ok(db) = self.db.lock() {
+                let _ = db.repoint_profiles_proxy(&sp.config, &next_conn);
+            }
+            sp.config.protocol = next_conn.protocol;
+            sp.config.host = next_conn.host;
+            sp.config.port = next_conn.port;
+            sp.config.username = next_conn.username;
+            sp.config.password = next_conn.password;
+            sp.resolved_geo = None;
+            sp.last_error = None;
+        }
         sp.config.change_ip_url = next_rot;
         sp.expired_at = next_exp;
         if let Ok(db) = self.db.lock() {
@@ -2241,7 +2396,7 @@ impl BonLoginApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_handle
                 .spawn_blocking(move || -> anyhow::Result<Option<(String, usize)>> {
-                    let Some(path_str) = Self::choose_macos_file_blocking(
+                    let Some(path_str) = crate::platform::choose_file_blocking(
                         "Choose BonLogin Profiles JSON Backup",
                         &["json"],
                     ) else {
@@ -2372,7 +2527,10 @@ impl BonLoginApp {
                 "Step for flow named above, e.g. --out otp http https://api.x/otp  or  fill \"#otp\" {{otp}}",
             )
         });
+        let schedule_input = cx.new(|cx| InputState::new(window, cx).placeholder("every 6h  or  daily 09:00"));
+        self.reload_schedules();
         self.popup_modal = Some(ActivePopupModal::AgentFlows(AgentFlowsModalState {
+            schedule_input,
             target_id: profile_id,
             expanded_flow_name: None,
             save_name_input,
@@ -2811,7 +2969,7 @@ impl BonLoginApp {
     }
 
     pub fn open_arrange_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let disp_rects = crate::launcher::macos_active_display_rects();
+        let disp_rects = crate::launcher::display_rects();
         let sel_idx = self
             .saved_arrange_prefs
             .display_idx
@@ -2876,7 +3034,7 @@ impl BonLoginApp {
             return;
         };
 
-        let display_rects = crate::launcher::macos_active_display_rects();
+        let display_rects = crate::launcher::display_rects();
         let disp_idx = self
             .arrange_display_idx
             .min(display_rects.len().saturating_sub(1));
@@ -3202,6 +3360,27 @@ impl BonLoginApp {
                 });
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Hides the real window; the browser goes on in the Live view.
+    pub fn dock_profile_browser(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        let Some(ProfileStatus::Running(info)) = self.statuses.get(profile_id).cloned() else {
+            return;
+        };
+        let id = profile_id.to_string();
+        let root_dir = self.workspace_root.clone();
+        let task = self.tokio_handle.spawn_blocking(move || crate::launcher::dock_browser_in(&root_dir, &id, &info));
+        cx.spawn(async move |this, cx| {
+            let res = task.await.unwrap_or_else(|e| Err(anyhow::anyhow!("Join error: {e}")));
+            // The button follows the next status poll.
+            if let Err(e) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.banner_message = Some(format!("Hide window failed: {e}"));
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -3578,19 +3757,11 @@ impl BonLoginApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_handle
                 .spawn_blocking(move || -> anyhow::Result<Option<(String, usize)>> {
-                    let out = std::process::Command::new("osascript")
-                        .args([
-                            "-e",
-                            "POSIX path of (choose file with prompt \"Choose Profiles CSV/TSV File\")",
-                        ])
-                        .output()?;
-                    if !out.status.success() {
+                    let Some(path_str) =
+                        crate::platform::choose_file_blocking("Choose Profiles CSV/TSV File", &[])
+                    else {
                         return Ok(None);
-                    }
-                    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if path_str.is_empty() {
-                        return Ok(None);
-                    }
+                    };
                     let raw = std::fs::read_to_string(&path_str)?;
                     let count = db
                         .lock()
@@ -3785,7 +3956,7 @@ impl BonLoginApp {
         cx.spawn(async move |this, cx| {
             let chosen = tokio_handle
                 .spawn_blocking(|| {
-                    Self::choose_macos_file_blocking(
+                    crate::platform::choose_file_blocking(
                         "Select BonLogin Profile Backup (.zip)",
                         &["zip"],
                     )
@@ -4836,6 +5007,10 @@ impl BonLoginApp {
                         app.reload_profiles();
                         app.statuses
                             .insert(pid.clone(), ProfileStatus::Running(info.clone()));
+                        // A docked browser has no window of its own, so show where it opened.
+                        if info.docked && app.active_view == WorkspaceView::Profiles && app.popup_modal.is_none() {
+                            app.active_view = WorkspaceView::Live;
+                        }
                         app.banner_message = Some(format!(
                             "Launched PID {} • Agent session: bon_{short_id} (port {})",
                             info.pid, info.cdp_port
@@ -4902,15 +5077,17 @@ impl BonLoginApp {
         }
         self.installing_kernel = true;
         self.banner_message = Some(
-            "Downloading & installing adryfish/fingerprint-chromium 148.0.7778.215 (~140MB)..."
-                .to_string(),
+            format!(
+                "Downloading & installing fingerprint-chromium {} (~140-190MB)...",
+                crate::kernel::installable_versions()[0]
+            ),
         );
         cx.notify();
 
         let tokio_handle = self.tokio_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = tokio_handle
-                .spawn_blocking(move || crate::launcher::install_adryfish_kernel_blocking_opts(force))
+                .spawn_blocking(move || crate::launcher::install_adryfish_kernel_blocking_opts(force, None))
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("Kernel install join error: {e}")));
 
@@ -5173,7 +5350,7 @@ impl BonLoginApp {
                     }
                     let disp_idx = self.arrange_display_idx;
                     self.tokio_handle.spawn_blocking(move || {
-                        let mon_rect = crate::launcher::macos_display_rect(disp_idx);
+                        let mon_rect = crate::launcher::display_rect(disp_idx);
                         let (_, _, mw, mh) = mon_rect;
                         let (aw, ah) =
                             crate::launcher::auto_fit_window_size(mw, mh, tile_targets.len());

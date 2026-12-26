@@ -7,6 +7,7 @@ use crate::models::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
+use crate::platform::command;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,207 +17,7 @@ pub use crate::bookmarks::{read_profile_bookmarks_in, parse_bookmarks_editable, 
 pub use crate::archive::{export_profile_archive_zip_in, import_profile_archive_zip_in};
 
 
-#[derive(Debug, Clone)]
-pub struct KernelInfo {
-    pub path: PathBuf,
-    pub version_label: String,
-}
-
-pub fn app_support_dir() -> PathBuf {
-    crate::db::app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("com.bonlogin.app"))
-}
-
-/// Locates the `adryfish/fingerprint-chromium` binary on macOS.
-pub fn locate_chromium_kernel() -> Option<KernelInfo> {
-    if let Ok(env_path) = std::env::var("BONLOGIN_CHROMIUM_PATH") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(KernelInfo {
-                    path: p,
-                    version_label: "Custom Kernel (BONLOGIN_CHROMIUM_PATH)".to_string(),
-                });
-            }
-        }
-    }
-
-    let mut candidate_roots = vec![app_support_dir().join("kernels")];
-    let sys_kernels = crate::db::system_app_data_dir().join("kernels");
-    if !candidate_roots.contains(&sys_kernels) {
-        candidate_roots.push(sys_kernels);
-    }
-    for kernels_dir in candidate_roots {
-        if !kernels_dir.is_dir() {
-            continue;
-        }
-        let direct_app = kernels_dir.join("Chromium.app/Contents/MacOS/Chromium");
-        if direct_app.is_file() {
-            return Some(KernelInfo {
-                path: direct_app,
-                version_label: "adryfish Chromium (Bundled)".to_string(),
-            });
-        }
-
-        if let Ok(entries) = std::fs::read_dir(&kernels_dir) {
-            let mut subdirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort_by(|a, b| b.cmp(a));
-
-            for dir in subdirs {
-                let candidate = dir.join("Chromium.app/Contents/MacOS/Chromium");
-                if candidate.is_file() {
-                    let folder_name = dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("adryfish-chromium");
-                    return Some(KernelInfo {
-                        path: candidate,
-                        version_label: folder_name.to_string(),
-                    });
-                }
-            }
-        }
-    }
-
-    let system_app = PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium");
-    if system_app.is_file() {
-        return Some(KernelInfo {
-            path: system_app,
-            version_label: "Applications/Chromium.app".to_string(),
-        });
-    }
-    None
-}
-
-
-/// Removes macOS Gatekeeper quarantine attributes (`com.apple.quarantine`) when present on the `.app` bundle.
-pub fn unquarantine_macos_app(binary_path: &Path) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    fn has_quarantine_xattr(p: &Path) -> bool {
-        unsafe extern "C" {
-            fn getxattr(
-                path: *const std::ffi::c_char,
-                name: *const std::ffi::c_char,
-                value: *mut std::ffi::c_void,
-                size: usize,
-                position: u32,
-                options: std::ffi::c_int,
-            ) -> isize;
-        }
-        let Ok(c_path) = CString::new(p.as_os_str().as_bytes()) else {
-            return true;
-        };
-        unsafe {
-            getxattr(
-                c_path.as_ptr(),
-                c"com.apple.quarantine".as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-            ) >= 0
-        }
-    }
-
-    let target = binary_path
-        .ancestors()
-        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-        .unwrap_or(binary_path);
-
-    if !has_quarantine_xattr(target) && !has_quarantine_xattr(binary_path) {
-        return;
-    }
-    let _ = Command::new("xattr")
-        .args(["-cr", &target.to_string_lossy()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-pub const ADRYFISH_MACOS_DMG_URL: &str = "https://github.com/adryfish/fingerprint-chromium/releases/download/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_macos.dmg";
-pub const ADRYFISH_MACOS_VERSION_DIR: &str = "chromium-148.0.7778.215";
-
-pub fn install_adryfish_kernel_blocking_opts(force: bool) -> Result<KernelInfo> {
-    if !force && let Some(existing) = locate_chromium_kernel() {
-        unquarantine_macos_app(&existing.path);
-        return Ok(existing);
-    }
-
-    let dest_dir = app_support_dir()
-        .join("kernels")
-        .join(ADRYFISH_MACOS_VERSION_DIR);
-    std::fs::create_dir_all(&dest_dir)?;
-
-    let dmg_path = dest_dir.join("adryfish-chromium.dmg");
-    let mount_point = dest_dir.join("mnt");
-    let _ = std::fs::remove_dir_all(&mount_point);
-    std::fs::create_dir_all(&mount_point)?;
-
-    let curl_status = Command::new("curl")
-        .args([
-            "-fL",
-            "--retry",
-            "2",
-            "-o",
-            &dmg_path.to_string_lossy(),
-            ADRYFISH_MACOS_DMG_URL,
-        ])
-        .status()
-        .context("Failed to execute curl to download adryfish DMG")?;
-    if !curl_status.success() {
-        bail!("Failed to download adryfish DMG from GitHub releases");
-    }
-
-    let attach_status = Command::new("hdiutil")
-        .args([
-            "attach",
-            &dmg_path.to_string_lossy(),
-            "-mountpoint",
-            &mount_point.to_string_lossy(),
-            "-nobrowse",
-            "-readonly",
-            "-quiet",
-        ])
-        .status()
-        .context("Failed to mount adryfish DMG via hdiutil")?;
-    if !attach_status.success() {
-        bail!("hdiutil attach failed on downloaded DMG");
-    }
-
-    let mounted_app = mount_point.join("Chromium.app");
-    let target_app = dest_dir.join("Chromium.app");
-    let _ = std::fs::remove_dir_all(&target_app);
-
-    let cp_res = Command::new("cp")
-        .args([
-            "-R",
-            &mounted_app.to_string_lossy(),
-            &target_app.to_string_lossy(),
-        ])
-        .status();
-
-    let _ = Command::new("hdiutil")
-        .args(["detach", &mount_point.to_string_lossy(), "-force", "-quiet"])
-        .status();
-    let _ = std::fs::remove_dir_all(&mount_point);
-    let _ = std::fs::remove_file(&dmg_path);
-
-    let cp_status = cp_res.context("Failed to copy Chromium.app from mounted DMG")?;
-    if !cp_status.success() {
-        bail!("cp -R Chromium.app failed");
-    }
-
-    let binary_path = target_app.join("Contents/MacOS/Chromium");
-    unquarantine_macos_app(&binary_path);
-
-    locate_chromium_kernel().ok_or_else(|| anyhow!("Kernel installed but binary not found"))
-}
+pub use crate::kernel::*;
 
 pub fn profile_user_data_dir_in(root_dir: &Path, profile_id: &str) -> Result<PathBuf> {
     let dir = root_dir.join("profiles").join(profile_id);
@@ -245,7 +46,11 @@ pub(crate) fn launch_error_file_path_in(root_dir: &Path, profile_id: &str) -> Pa
         .join("bon_launch_error.txt")
 }
 
-fn unix_pid_alive(pid: u32) -> bool {
+#[cfg(windows)]
+use crate::platform::win::pid_alive;
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
@@ -255,6 +60,7 @@ fn unix_pid_alive(pid: u32) -> bool {
     let rc = unsafe { kill(pid as i32, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
+#[cfg(unix)]
 fn unix_send_signal(pid: u32, sig: i32) {
     if pid > 0 && pid <= i32::MAX as u32 {
         unsafe extern "C" {
@@ -267,15 +73,21 @@ fn unix_send_signal(pid: u32, sig: i32) {
 }
 
 /// Checks whether a profile currently has a live Chromium instance with an open window.
+/// Present while the browser window is hidden. The injected dylib keeps it on macOS, BonLogin on Windows.
+fn docked_marker_in(root_dir: &Path, profile_id: &str) -> PathBuf {
+    root_dir.join("profiles").join(profile_id).join("bon_docked")
+}
+
 pub fn probe_live_runtime_in(root_dir: &Path, profile_id: &str) -> Option<RuntimeInfo> {
     let mut rt_path = runtime_file_path_in(root_dir, profile_id);
 
     let Ok(raw) = std::fs::read_to_string(&rt_path) else {
         return None;
     };
-    let Ok(info) = serde_json::from_str::<RuntimeInfo>(&raw) else {
+    let Ok(mut info) = serde_json::from_str::<RuntimeInfo>(&raw) else {
         return None;
     };
+    info.docked = docked_marker_in(root_dir, profile_id).exists();
 
     let pid_alive = rt_path
         .parent()
@@ -317,10 +129,22 @@ fn flush_prelaunch_state_if_needed_in(
     }
 }
 
+/// Windows Chromium has no SingletonLock symlink: `lockfile` proves the profile is open, bon_runtime.json names the PID.
+#[cfg(windows)]
+fn singleton_lock_pid(user_data_dir: &Path) -> Option<u32> {
+    if !crate::platform::win::profile_locked(user_data_dir) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(user_data_dir.join("bon_runtime.json")).ok()?;
+    let pid = serde_json::from_str::<RuntimeInfo>(&raw).ok()?.pid;
+    pid_is_chromium(pid).then_some(pid)
+}
+
+#[cfg(unix)]
 fn singleton_lock_pid(user_data_dir: &Path) -> Option<u32> {
     let target = std::fs::read_link(user_data_dir.join("SingletonLock")).ok()?;
     let pid: u32 = target.to_string_lossy().rsplit('-').next()?.parse().ok()?;
-    (unix_pid_alive(pid) && pid_is_chromium(pid)).then_some(pid)
+    (pid_alive(pid) && pid_is_chromium(pid)).then_some(pid)
 }
 
 /// After a crash or reboot the lock's PID may belong to Slack or Finder; only a Chromium binary may own it.
@@ -347,9 +171,12 @@ fn pid_is_chromium(pid: u32) -> bool {
     path.ends_with(b"/Contents/MacOS/Chromium")
 }
 
-#[cfg(not(target_os = "macos"))]
-fn pid_is_chromium(_pid: u32) -> bool {
-    true
+#[cfg(windows)]
+fn pid_is_chromium(pid: u32) -> bool {
+    crate::platform::win::pid_exe(pid)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("chrome.exe")))
+        .unwrap_or(false)
+        && pid_alive(pid)
 }
 
 /// A PID from bon_runtime.json is trusted only while it still holds this profile's SingletonLock,
@@ -362,6 +189,7 @@ fn cleanup_stale_singleton_locks(user_data_dir: &Path) {
     if singleton_lock_pid(user_data_dir).is_some() {
         return;
     }
+    // On Windows the OS removes `lockfile` itself and none of these exist, so the loop is a no-op there.
     for name in ["SingletonLock", "SingletonSocket", "SingletonCookie", "RunningChromeVersion"] {
         let _ = std::fs::remove_file(user_data_dir.join(name));
     }
@@ -387,11 +215,13 @@ fn close_agent_browser_session_async_in(root_dir: &Path, short_id: &str) {
 }
 
 fn terminate_pid_gracefully(pid: u32, mut has_exited: impl FnMut() -> bool) {
-    #[cfg(unix)]
     if pid > 0 {
         // Chromium with many tabs needs several seconds to flush the Cookies SQLite file before SIGKILL.
         const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(8);
+        #[cfg(unix)]
         unix_send_signal(pid, 15);
+        #[cfg(windows)]
+        crate::platform::win::close_windows(pid);
         let deadline = std::time::Instant::now() + GRACEFUL_EXIT_TIMEOUT;
         let mut i = 0u32;
         while std::time::Instant::now() < deadline {
@@ -403,7 +233,10 @@ fn terminate_pid_gracefully(pid: u32, mut has_exited: impl FnMut() -> bool) {
             std::thread::sleep(Duration::from_millis(wait_ms));
         }
         if !has_exited() {
+            #[cfg(unix)]
             unix_send_signal(pid, 9);
+            #[cfg(windows)]
+            crate::platform::win::terminate(pid);
         }
     }
 }
@@ -424,6 +257,7 @@ pub fn stop_external_runtime_in(root_dir: &Path, profile_id: &str, short_id: &st
                     cdp_port,
                     ws_url,
                     local_proxy_port: None,
+                    docked: false,
                 })
         });
     let had_files = rt_path.is_file() || active_port_path.is_file();
@@ -433,7 +267,7 @@ pub fn stop_external_runtime_in(root_dir: &Path, profile_id: &str, short_id: &st
         flush_prelaunch_state_if_needed_in(root_dir, short_id, info.cdp_port, &info.ws_url);
         if info.pid > 0 {
             if runtime_pid_owns_profile(&prof_dir, info.pid) {
-                terminate_pid_gracefully(info.pid, || !unix_pid_alive(info.pid));
+                terminate_pid_gracefully(info.pid, || !pid_alive(info.pid));
                 stopped_any = true;
             }
         } else if let Some(list_body) = cdp_http_get_body(info.cdp_port, "/json/list")
@@ -656,7 +490,11 @@ fn clean_dir_ephemeral_recursive(dir: &Path) -> u64 {
 /// Returns `(freed_bytes, remaining_bytes)`.
 /// True while a Chromium still holds the profile, even with every window closed (probe_live_runtime_in says None then).
 fn profile_dir_in_use_in(root_dir: &Path, profile_id: &str) -> bool {
-    singleton_lock_pid(&root_dir.join("profiles").join(profile_id)).is_some()
+    let dir = root_dir.join("profiles").join(profile_id);
+    #[cfg(windows)]
+    return crate::platform::win::profile_locked(&dir);
+    #[cfg(not(windows))]
+    singleton_lock_pid(&dir).is_some()
 }
 
 pub fn clean_profile_cache_in(root_dir: &Path, profile_id: &str) -> Result<(u64, u64)> {
@@ -760,10 +598,13 @@ pub fn build_chromium_args_with_extensions(
         ),
         format!("--lang={icu_locale}"),
         format!("--accept-lang={accept_lang}"),
-        "-AppleLanguages".to_string(),
-        // XML plist array sets macOS NSUserDefaults AppleLanguages without parsing as a valid GURL in StartupBrowserCreator
-        format!("<array><string>{locale}</string></array>"),
     ];
+    // XML plist array sets macOS NSUserDefaults AppleLanguages without parsing as a valid GURL in StartupBrowserCreator.
+    // Other systems would open the pair as two startup URLs.
+    if cfg!(target_os = "macos") {
+        args.push("-AppleLanguages".to_string());
+        args.push(format!("<array><string>{locale}</string></array>"));
+    }
     if let Some(tz) = timezone_opt {
         args.push(format!("--timezone={tz}"));
     }
@@ -780,7 +621,7 @@ pub fn build_chromium_args_with_extensions(
 
     if let Some(port) = local_proxy_port {
         args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
-        args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string());
+        // No --host-resolver-rules: Chromium 148 shows an "unsupported flag" infobar for it; the HTTP proxy tunnel gets hostnames via CONNECT, so no local DNS.
     }
 
     if !extension_dirs.is_empty() {
@@ -826,6 +667,11 @@ pub fn build_chromium_args_with_extensions(
         "--disable-component-update".to_string(),
         "--no-pings".to_string(),
         "--disable-domain-reliability".to_string(),
+        // Patchright defaults: covered/background windows keep rendering, so flows on many
+        // profiles at once don't stall on input that waits for a frame.
+        "--disable-backgrounding-occluded-windows".to_string(),
+        "--disable-renderer-backgrounding".to_string(),
+        "--disable-background-timer-throttling".to_string(),
     ]);
 
     // CDP dynamic port allocation
@@ -834,15 +680,20 @@ pub fn build_chromium_args_with_extensions(
         "--remote-debugging-address=127.0.0.1".to_string(),
     ]);
 
-    for url in profile.startup_urls() {
+    // Startup URLs open next to restored tabs, so they are only the fallback for a profile without a session.
+    let has_session = profile.restore_tabs
+        && std::fs::read_dir(user_data_dir.join("Default").join("Sessions")).is_ok_and(|mut d| d.next().is_some());
+    // The flag, because Chromium ignores an edited `session.restore_on_startup` preference.
+    if has_session {
+        args.push("--restore-last-session".to_string());
+    }
+    let startup_urls = if has_session { Vec::new() } else { profile.startup_urls() };
+    for url in startup_urls {
         let resolved_url = if matches!(
             url.to_ascii_lowercase().as_str(),
             "bon://preflight" | "bon://start" | "preflight"
         ) {
-            format!(
-                "file://{}",
-                user_data_dir.join("bon_preflight.html").to_string_lossy()
-            )
+            crate::platform::file_url(&user_data_dir.join("bon_preflight.html"))
         } else {
             url
         };
@@ -903,13 +754,13 @@ pub struct RunningProcess {
     info: RuntimeInfo,
     short_id: String,
     tunnel: Option<crate::proxy_tunnel::LocalProxyTunnel>,
+    /// Held for its lifetime: `info.cdp_port` and `info.ws_url` point at it.
+    _cdp_guard: Option<crate::cdp_guard::CdpGuard>,
     saw_window: bool,
     empty_window_polls: u8,
     launched_at: std::time::Instant,
 }
 
-    /// Held for its lifetime: `info.cdp_port` and `info.ws_url` point at it.
-    _cdp_guard: Option<crate::cdp_guard::CdpGuard>,
 impl RunningProcess {
     pub fn is_process_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -991,6 +842,7 @@ type InFlightLaunchMap = std::collections::HashMap<String, InFlightEntry>;
 #[derive(Clone)]
 pub struct RuntimeSupervisor {
     root_dir: PathBuf,
+    docked: bool,
     kernel_override: Option<PathBuf>,
     processes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, RunningProcess>>>,
     in_flight: std::sync::Arc<std::sync::Mutex<InFlightLaunchMap>>,
@@ -1010,6 +862,7 @@ impl RuntimeSupervisor {
     pub fn new_in(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
+            docked: false,
             kernel_override: None,
             processes: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -1028,6 +881,12 @@ impl RuntimeSupervisor {
 
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
+    }
+
+    /// Launches open inside the Live view: the real browser window stays hidden.
+    pub fn docked(mut self) -> Self {
+        self.docked = true;
+        self
     }
 
     pub fn record_post_launch_db(
@@ -1065,12 +924,12 @@ impl RuntimeSupervisor {
             info,
             short_id: short_id.to_string(),
             tunnel: None,
+            _cdp_guard: None,
             saw_window: true,
             empty_window_polls: 0,
             launched_at: std::time::Instant::now(),
         });
     }
-            _cdp_guard: None,
 
     pub fn contains_owned(&self, profile_id: &str) -> bool {
         self.processes
@@ -1083,7 +942,9 @@ impl RuntimeSupervisor {
         if let Ok(map) = self.processes.lock()
             && let Some(p) = map.get(profile_id)
         {
-            return Some(p.info.clone());
+            let mut info = p.info.clone();
+            info.docked = docked_marker_in(&self.root_dir, profile_id).exists();
+            return Some(info);
         }
         probe_live_runtime_in(&self.root_dir, profile_id)
     }
@@ -1171,6 +1032,7 @@ impl RuntimeSupervisor {
             &self.root_dir,
             profile,
             self.kernel_override.as_deref(),
+            self.docked,
         )
         .await
         {
@@ -1246,18 +1108,25 @@ impl RuntimeSupervisor {
         });
     }
 
+    /// Also reports an owned browser as live when its window was hidden or shown since the last call.
     pub fn reconcile_live(
         &self,
         candidate_ids: &[String],
     ) -> (Vec<String>, std::collections::HashMap<String, RuntimeInfo>) {
         let mut exited_procs = Vec::new();
         let mut in_proc_ids = std::collections::HashSet::new();
+        let mut live = std::collections::HashMap::new();
         if let Ok(mut map) = self.processes.lock() {
             let dead_ids: Vec<String> = map
                 .iter_mut()
                 .filter_map(|(id, proc)| {
                     if proc.is_alive() {
                         in_proc_ids.insert(id.clone());
+                        let docked = docked_marker_in(&self.root_dir, id).exists();
+                        if proc.info.docked != docked {
+                            proc.info.docked = docked;
+                            live.insert(id.clone(), proc.info.clone());
+                        }
                         None
                     } else {
                         Some(id.clone())
@@ -1275,15 +1144,14 @@ impl RuntimeSupervisor {
             proc.stop_gracefully();
             exited.push(id);
         }
-        let mut external_live = std::collections::HashMap::new();
         for pid in candidate_ids {
             if !in_proc_ids.contains(pid)
                 && let Some(info) = probe_live_runtime_in(&self.root_dir, pid)
             {
-                external_live.insert(pid.clone(), info);
+                live.insert(pid.clone(), info);
             }
         }
-        (exited, external_live)
+        (exited, live)
     }
 }
 
@@ -1291,7 +1159,7 @@ pub async fn launch_profile_in(
     root_dir: &Path,
     profile: &Profile,
 ) -> Result<(RunningProcess, Option<GeoInfo>)> {
-    launch_profile_with_kernel_in(root_dir, profile, None).await
+    launch_profile_with_kernel_in(root_dir, profile, None, false).await
 }
 
 fn acquire_profile_launch_lock_in(root_dir: &Path, profile_id: &str) -> Result<std::fs::File> {
@@ -1310,17 +1178,16 @@ pub(crate) async fn launch_profile_with_kernel_in(
     root_dir: &Path,
     profile: &Profile,
     kernel_override: Option<&Path>,
+    docked: bool,
 ) -> Result<(RunningProcess, Option<GeoInfo>)> {
-    let kernel_path = match kernel_override {
-        Some(p) => p.to_path_buf(),
-        None => locate_chromium_kernel()
-            .ok_or_else(|| {
-                anyhow!(
-                    "adryfish/fingerprint-chromium binary not found. Click 'Download Kernel 148' \
-                     in the top bar or place Chromium.app in ~/Library/Application Support/com.bonlogin.app/kernels/."
-                )
-            })?
-            .path,
+    let (kernel_path, engine, kernel_label) = match kernel_override {
+        Some(p) => (p.to_path_buf(), KernelEngine::Adryfish, None),
+        None => {
+            let k = kernel_for_profile(profile)?;
+            // The env override is a developer switch, not a version to pin.
+            let label = std::env::var_os("BONLOGIN_CHROMIUM_PATH").is_none().then_some(k.version_label);
+            (k.path, k.engine, label)
+        }
     };
 
     // Held until this fn returns: GUI and CLI daemon must not launch one profile at once,
@@ -1341,6 +1208,7 @@ pub(crate) async fn launch_profile_with_kernel_in(
         }
         sync_enabled_remote_extensions_in(&root_for_prep).await;
     };
+    let home_country = profile.locked_country().map(str::to_string);
     let geo_fut = async {
         if let Some(proxy_cfg) = &profile.proxy {
             let mut tun = crate::proxy_tunnel::LocalProxyTunnel::start(proxy_cfg.clone()).await?;
@@ -1356,7 +1224,19 @@ pub(crate) async fn launch_profile_with_kernel_in(
                         }
                     })
                     .await;
-                    if let Some(reason) = geo.launch_block_reason(profile.ip_policy) {
+                    let moved = home_country.as_deref().filter(|home| !home.eq_ignore_ascii_case(&geo.country_code));
+                    if let Some(home) = moved {
+                        tun.stop();
+                        Err(anyhow!(
+                            "Proxy exit moved from {home} to {} ({}). Launch blocked so the account does not jump countries. \
+                             If this is intended, set Country lock to 'Next IP' in Edit Profile > Proxy \
+                             (CLI: bon-login profile update {} --country-lock {})",
+                            geo.country_code,
+                            geo.ip,
+                            profile.short_id(),
+                            geo.country_code
+                        ))
+                    } else if let Some(reason) = geo.launch_block_reason(profile.ip_policy) {
                         tun.stop();
                         Err(anyhow!("Proxy check failed (Fail-Closed): {reason}"))
                     } else {
@@ -1395,17 +1275,25 @@ pub(crate) async fn launch_profile_with_kernel_in(
     let _ = std::fs::remove_file(&active_port_file);
     let _ = std::fs::remove_file(runtime_file_path_in(root_dir, &profile.id));
     let _ = std::fs::remove_file(launch_error_file_path_in(root_dir, &profile.id));
+    let _ = std::fs::remove_file(docked_marker_in(root_dir, &profile.id));
     cleanup_stale_singleton_locks(&user_data_dir);
+    // Unless the profile asks for its last tabs, drop the saved session so only startup URLs open.
+    if !profile.restore_tabs {
+        let _ = std::fs::remove_dir_all(user_data_dir.join("Default").join("Sessions"));
+    }
     let _ = profile_download_dir_in(root_dir, &profile.short_id());
     ensure_profile_bookmarks(profile, &user_data_dir);
     let _ = write_profile_preflight_card(profile, &user_data_dir, newly_resolved_geo.as_ref());
     let ext_dirs = discover_unpacked_extensions_in(root_dir);
-    let args = build_chromium_args_with_extensions(
-        profile,
-        local_proxy_port,
-        &user_data_dir,
-        newly_resolved_geo.as_ref(),
-        &ext_dirs,
+    let args = adapt_args(
+        engine,
+        build_chromium_args_with_extensions(
+            profile,
+            local_proxy_port,
+            &user_data_dir,
+            newly_resolved_geo.as_ref(),
+            &ext_dirs,
+        ),
     );
 
     struct SpawnedChildGuard {
@@ -1429,7 +1317,7 @@ pub(crate) async fn launch_profile_with_kernel_in(
         }
     }
 
-    let mut cmd = Command::new(&kernel_path);
+    let mut cmd = command(&kernel_path);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1437,6 +1325,9 @@ pub(crate) async fn launch_profile_with_kernel_in(
     #[cfg(target_os = "macos")]
     if let Some(ref dylib) = winbounds_dylib {
         cmd.env("DYLD_INSERT_LIBRARIES", dylib);
+        if docked {
+            cmd.env("BONLOGIN_DOCKED", "1");
+        }
     }
     let mut child_guard = match cmd.spawn()
     {
@@ -1492,17 +1383,18 @@ pub(crate) async fn launch_profile_with_kernel_in(
             );
         }
     };
+    // Every published endpoint is the guard's, so no client's `Runtime.enable` leaks to pages.
+    // Fail-closed: no guard, no launch (the tunnel and child guards clean up on this early return).
+    let cdp_guard = crate::cdp_guard::CdpGuard::start(cdp_port)?;
+    let ws_url = ws_url.replacen(&format!(":{cdp_port}/"), &format!(":{}/", cdp_guard.local_port()), 1);
     let info = RuntimeInfo {
         pid,
         cdp_port: cdp_guard.local_port(),
         ws_url: ws_url.clone(),
         local_proxy_port,
+        docked: false,
     };
     let mut saw_window = false;
-    // Every published endpoint is the guard's, so no client's `Runtime.enable` leaks to pages.
-    // Fail-closed: no guard, no launch (the tunnel and child guards clean up on this early return).
-    let cdp_guard = crate::cdp_guard::CdpGuard::start(cdp_port)?;
-    let ws_url = ws_url.replacen(&format!(":{cdp_port}/"), &format!(":{}/", cdp_guard.local_port()), 1);
     for i in 0..135 {
         if cdp_has_open_window(cdp_port) == Some(true) {
             saw_window = true;
@@ -1511,6 +1403,13 @@ pub(crate) async fn launch_profile_with_kernel_in(
         let poll_ms = if i < 25 { 10 } else { 25 };
         tokio::time::sleep(Duration::from_millis(poll_ms)).await;
     }
+    // macOS starts hidden through the dylib above; Windows can only hide a window that exists.
+    #[cfg(windows)]
+    if docked {
+        let _ = dock_browser_in(root_dir, &profile.id, &info);
+    }
+    let docked = docked_marker_in(root_dir, &profile.id).exists();
+    let info = RuntimeInfo { docked, ..info };
     let short_id = profile.short_id();
     clear_flow_session_cache_in(root_dir, &short_id);
     let prelaunch_cookies = read_prelaunch_cookies_in(root_dir, &short_id);
@@ -1520,8 +1419,13 @@ pub(crate) async fn launch_profile_with_kernel_in(
         let startup_url_hint = profile.startup_url.clone();
         let root_for_ck = root_dir.to_path_buf();
         let _ = tokio::task::spawn_blocking(move || {
+            // `state load` navigates the active tab to each saved origin (facebook.com instead of the startup URL);
+            // that localStorage already lives in this persistent user-data-dir, so launch replays cookies only.
             let payload = parse_and_normalize_cookies(&prelaunch_cookies, Some(&startup_url_hint))
-                .map(|b| b.to_state_json_pretty())
+                .map(|mut b| {
+                    b.origins.clear();
+                    b.to_state_json_pretty()
+                })
                 .unwrap_or(prelaunch_cookies);
             let _ = agent_import_state_or_cookies_in(&root_for_ck, &sid, &ws_clone, &payload);
         })
@@ -1532,6 +1436,11 @@ pub(crate) async fn launch_profile_with_kernel_in(
             &runtime_file_path_in(root_dir, &profile.id),
             json.as_bytes(),
         );
+    }
+    // Pinned only now: a failed launch must not tie the profile to a kernel or a country.
+    if let Ok(db) = crate::db::Database::open_at(root_dir) {
+        let country = newly_resolved_geo.as_ref().filter(|_| profile.proxy.is_some()).map(|g| g.country_code.as_str());
+        let _ = db.pin_after_launch(&profile.id, kernel_label.as_deref(), country);
     }
     let child = child_guard
         .child
@@ -1545,6 +1454,7 @@ pub(crate) async fn launch_profile_with_kernel_in(
             info,
             short_id,
             tunnel,
+            _cdp_guard: Some(cdp_guard),
             saw_window,
             empty_window_polls: 0,
             launched_at: std::time::Instant::now(),
@@ -1557,7 +1467,6 @@ pub(crate) async fn launch_profile_with_kernel_in(
 // Built-in `vercel-labs/agent-browser` Runner, Cookie Robot & State Manager
 // ---------------------------------------------------------------------------
 
-            _cdp_guard: Some(cdp_guard),
 /// A wedged agent-browser daemon must not block Stop/Quit (SIGTERM is sent after the cookie flush).
 const AGENT_BROWSER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1616,13 +1525,28 @@ fn agent_browser_cmd() -> Command {
                 return local_bin;
             }
         }
+        // npm's Windows shim is a .cmd that Rust cannot find by bare name and that mangles JSON arguments.
+        if cfg!(windows)
+            && let Some(exe) = std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .flat_map(|d| {
+                        [
+                            d.join("agent-browser.exe"),
+                            d.join("node_modules/agent-browser/bin/agent-browser-win32-x64.exe"),
+                        ]
+                    })
+                    .find(|p| p.is_file())
+            })
+        {
+            return exe;
+        }
         let brew_bin = Path::new("/opt/homebrew/bin/agent-browser");
         if brew_bin.is_file() {
             return brew_bin.to_path_buf();
         }
         PathBuf::from("agent-browser")
     });
-    let mut cmd = Command::new(BIN.as_os_str());
+    let mut cmd = command(BIN.as_os_str());
     cmd.env("AGENT_BROWSER_NO_VERSION_CHECK", "1")
         .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "0");
     cmd
@@ -1711,12 +1635,20 @@ pub fn parse_window_size(raw: &str) -> Option<(i32, i32)> {
     (w >= 200 && h >= 180).then_some((w.min(7680), h.min(4320)))
 }
 
+/// Usable work area of every display, in CDP window coordinates.
+#[cfg(windows)]
+pub fn display_rects() -> Vec<(i32, i32, i32, i32)> {
+    let rects = crate::platform::win::display_rects();
+    if rects.is_empty() { vec![(0, 0, 1920, 1040)] } else { rects }
+}
+
 /// Queries macOS `NSScreen.screens` (`visibleFrame`, which excludes the macOS Menu Bar, Notch, and Dock)
 /// and converts from AppKit bottom-left coordinates into Quartz/CDP global top-left coordinates
 /// `(work_x, work_y, work_w, work_h)`. Falls back to `CGDisplayBounds` if AppKit screens are unavailable.
 /// Note: GPUI's `PlatformDisplay::bounds()` on macOS discards `origin` and always returns `(0, 0)`,
 /// which would place Display 2+ browser windows onto Display 1 if used directly.
-pub fn macos_active_display_rects() -> Vec<(i32, i32, i32, i32)> {
+#[cfg(not(windows))]
+pub fn display_rects() -> Vec<(i32, i32, i32, i32)> {
     #[cfg(target_os = "macos")]
     {
         #[repr(C)]
@@ -1834,8 +1766,8 @@ pub fn macos_active_display_rects() -> Vec<(i32, i32, i32, i32)> {
     vec![(0, 25, 1920, 1055)]
 }
 
-pub fn macos_display_rect(display_idx: usize) -> (i32, i32, i32, i32) {
-    let rects = macos_active_display_rects();
+pub fn display_rect(display_idx: usize) -> (i32, i32, i32, i32) {
+    let rects = display_rects();
     let idx = display_idx.min(rects.len().saturating_sub(1));
     rects.get(idx).copied().unwrap_or((0, 25, 1920, 1055))
 }
@@ -1874,15 +1806,58 @@ fn ensure_macos_winbounds_dylib_in(root_dir: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
+/// Browser id shared by our `ws_url` and the browser's own `DevToolsActivePort`; the ports differ (CDP guard).
+#[cfg(target_os = "macos")]
+fn browser_ws_id(ws_url: &str) -> &str {
+    ws_url.rsplit('/').next().unwrap_or_default()
+}
+
+/// Moves (when `width` > 0) and shows the real window, also when it was docked.
 #[cfg(target_os = "macos")]
 pub(crate) fn macos_post_winbounds_notification(
-    cdp_port: u16,
+    ws_url: &str,
     left: i32,
     top: i32,
     width: i32,
     height: i32,
     raise: bool,
 ) {
+    let id = browser_ws_id(ws_url);
+    macos_post_notification(
+        "com.bonlogin.winbounds",
+        &format!("{id},{left},{top},{width},{height},{}", i32::from(raise)),
+    );
+}
+
+/// Hides the real browser window; it keeps rendering for the Live view. `cdp_focus_window_in` shows it again.
+pub fn dock_browser_in(root_dir: &Path, profile_id: &str, info: &RuntimeInfo) -> Result<()> {
+    let marker = docked_marker_in(root_dir, profile_id);
+    #[cfg(windows)]
+    {
+        crate::platform::win::set_windows_hidden(info.pid, true);
+        std::fs::write(&marker, "")?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_post_notification("com.bonlogin.dock", browser_ws_id(&info.ws_url));
+        for _ in 0..40 {
+            if marker.exists() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        bail!("The browser did not hide its window. Relaunch the profile and try again")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (marker, info);
+        bail!("Hiding the browser window is not supported on this system")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_post_notification(name: &str, spec: &str) {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFNotificationCenterGetDistributedCenter() -> *mut std::ffi::c_void;
@@ -1905,11 +1880,6 @@ pub(crate) fn macos_post_winbounds_notification(
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CF_NOTIFICATION_DELIVER_IMMEDIATELY: usize = 1;
 
-    let name_bytes = b"com.bonlogin.winbounds";
-    let spec = format!(
-        "{cdp_port},{left},{top},{width},{height},{}",
-        if raise { 1 } else { 0 }
-    );
     unsafe {
         let center = CFNotificationCenterGetDistributedCenter();
         if center.is_null() {
@@ -1917,8 +1887,8 @@ pub(crate) fn macos_post_winbounds_notification(
         }
         let cf_name = CFStringCreateWithBytes(
             std::ptr::null(),
-            name_bytes.as_ptr(),
-            name_bytes.len() as isize,
+            name.as_ptr(),
+            name.len() as isize,
             K_CF_STRING_ENCODING_UTF8,
             0,
         );
@@ -2068,14 +2038,14 @@ pub(crate) fn encode_ws_client_text_frame(msg: &str) -> Vec<u8> {
 }
 
 /// Minimal stealth CDP WebSocket client (zero `Runtime.enable` or `Emulation.*` domains).
-struct CdpClient {
+pub(crate) struct CdpClient {
     stream: std::net::TcpStream,
     buf: Vec<u8>,
     next_id: u64,
 }
 
 impl CdpClient {
-    fn connect(cdp_port: u16, ws_url: &str) -> Result<Self> {
+    pub(crate) fn connect(cdp_port: u16, ws_url: &str) -> Result<Self> {
         use std::io::{Read, Write};
         use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 
@@ -2138,7 +2108,7 @@ impl CdpClient {
     }
 
     fn call(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let expected_id = self.next_id;
         self.next_id += 1;
         let req = serde_json::json!({
@@ -2148,65 +2118,8 @@ impl CdpClient {
         });
         let frame = encode_ws_client_text_frame(&req.to_string());
         self.stream.write_all(&frame)?;
-
-        let mut chunk = [0u8; 2048];
         for _ in 0..16 {
-            while self.buf.len() < 2 {
-                let n = self.stream.read(&mut chunk)?;
-                if n == 0 {
-                    bail!("EOF reading CDP WebSocket frame");
-                }
-                self.buf.extend_from_slice(&chunk[..n]);
-            }
-            let opcode = self.buf[0] & 0x0f;
-            let len0 = (self.buf[1] & 0x7f) as usize;
-            let (hdr_len, payload_len) = if len0 < 126 {
-                (2usize, len0)
-            } else if len0 == 126 {
-                while self.buf.len() < 4 {
-                    let n = self.stream.read(&mut chunk)?;
-                    if n == 0 {
-                        bail!("EOF reading CDP frame length");
-                    }
-                    self.buf.extend_from_slice(&chunk[..n]);
-                }
-                (4, u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize)
-            } else {
-                while self.buf.len() < 10 {
-                    let n = self.stream.read(&mut chunk)?;
-                    if n == 0 {
-                        bail!("EOF reading CDP 64-bit frame length");
-                    }
-                    self.buf.extend_from_slice(&chunk[..n]);
-                }
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&self.buf[2..10]);
-                (10, u64::from_be_bytes(arr) as usize)
-            };
-            const MAX_CDP_WS_FRAME_BYTES: usize = 32 * 1024 * 1024;
-            if payload_len > MAX_CDP_WS_FRAME_BYTES {
-                bail!(
-                    "CDP frame length ({payload_len} bytes) exceeds maximum ({MAX_CDP_WS_FRAME_BYTES})"
-                );
-            }
-            while self.buf.len() < hdr_len + payload_len {
-                let n = self.stream.read(&mut chunk)?;
-                if n == 0 {
-                    bail!("EOF reading CDP frame payload");
-                }
-                self.buf.extend_from_slice(&chunk[..n]);
-            }
-            let data: Vec<u8> = self.buf.drain(..hdr_len + payload_len).skip(hdr_len).collect();
-            if opcode == 0x8 {
-                bail!("CDP WebSocket closed by browser");
-            }
-            if opcode == 0x9 {
-                let pong = [0x8Au8, 0x80, 0x12, 0x34, 0x56, 0x78];
-                let _ = self.stream.write_all(&pong);
-                continue;
-            }
-            if opcode == 0x1
-                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data)
+            if let Some(val) = self.read_message()?
                 && val.get("id").and_then(|v| v.as_u64()) == Some(expected_id)
             {
                 if let Some(err) = val.get("error") {
@@ -2216,6 +2129,59 @@ impl CdpClient {
             }
         }
         bail!("Timed out waiting for CDP response id={expected_id}")
+    }
+
+    /// A second handle on the socket, for a caller that writes while another thread reads.
+    pub(crate) fn stream_clone(&self) -> std::io::Result<std::net::TcpStream> {
+        self.stream.try_clone()
+    }
+
+    fn fill(&mut self, len: usize) -> Result<()> {
+        use std::io::Read;
+        let mut chunk = [0u8; 16 * 1024];
+        while self.buf.len() < len {
+            let n = self.stream.read(&mut chunk)?;
+            if n == 0 {
+                bail!("EOF reading CDP WebSocket frame");
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(())
+    }
+
+    /// Reads one WebSocket frame. `None` = a control or non-JSON frame, already dealt with.
+    pub(crate) fn read_message(&mut self) -> Result<Option<serde_json::Value>> {
+        use std::io::Write;
+        self.fill(2)?;
+        let opcode = self.buf[0] & 0x0f;
+        let len0 = (self.buf[1] & 0x7f) as usize;
+        let (hdr_len, payload_len) = if len0 < 126 {
+            (2usize, len0)
+        } else if len0 == 126 {
+            self.fill(4)?;
+            (4, u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize)
+        } else {
+            self.fill(10)?;
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&self.buf[2..10]);
+            (10, u64::from_be_bytes(arr) as usize)
+        };
+        const MAX_CDP_WS_FRAME_BYTES: usize = 32 * 1024 * 1024;
+        if payload_len > MAX_CDP_WS_FRAME_BYTES {
+            bail!("CDP frame length ({payload_len} bytes) exceeds maximum ({MAX_CDP_WS_FRAME_BYTES})");
+        }
+        self.fill(hdr_len + payload_len)?;
+        let data: Vec<u8> = self.buf.drain(..hdr_len + payload_len).skip(hdr_len).collect();
+        match opcode {
+            0x8 => bail!("CDP WebSocket closed by browser"),
+            0x9 => {
+                let pong = [0x8Au8, 0x80, 0x12, 0x34, 0x56, 0x78];
+                let _ = self.stream.write_all(&pong);
+                Ok(None)
+            }
+            0x1 => Ok(serde_json::from_slice(&data).ok()),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -2284,7 +2250,7 @@ fn sync_page_rank(cdp: &mut CdpClient, target_id: &str) -> i32 {
 /// Page session for the tab the user is actually on.
 /// Rank 2: visible and focused. Rank 1: selected tab of an unfocused window.
 /// One tab skips the probe. Losing sockets are closed before the next dial.
-fn connect_focused_page(cdp_port: u16) -> Result<(String, CdpClient)> {
+pub(crate) fn connect_focused_page(cdp_port: u16) -> Result<(String, CdpClient)> {
     let pages = cdp_page_targets(cdp_port)?;
     if pages.len() == 1 {
         let (id, ws) = pages.into_iter().next().unwrap();
@@ -2316,11 +2282,12 @@ fn connect_focused_page(cdp_port: u16) -> Result<(String, CdpClient)> {
 
 /// Resizes, restores, or activates a running Chromium window via Browser-domain CDP (`Browser.setWindowBounds`),
 /// preserving 100% stealth (no `Emulation.*` or `Runtime.enable`).
+#[cfg_attr(windows, allow(unused_variables))]
 fn cdp_update_and_activate_window(
     cdp_port: u16,
     ws_url: &str,
     rect: Option<(i32, i32, i32, i32)>,
-    raise_macos: bool,
+    raise: bool,
 ) -> Result<()> {
     let (target_id, _) = cdp_first_page_target(cdp_port)?;
     let mut cdp = CdpClient::connect(cdp_port, ws_url)?;
@@ -2372,9 +2339,9 @@ fn cdp_update_and_activate_window(
 
     #[cfg(target_os = "macos")]
     if let Some((left, top, width, height)) = rect {
-        macos_post_winbounds_notification(cdp_port, left, top, width, height, raise_macos);
-    } else if raise_macos {
-        macos_post_winbounds_notification(cdp_port, 0, 0, 0, 0, true);
+        macos_post_winbounds_notification(ws_url, left, top, width, height, raise);
+    } else if raise {
+        macos_post_winbounds_notification(ws_url, 0, 0, 0, 0, true);
     }
     Ok(())
 }
@@ -2411,18 +2378,24 @@ pub fn cdp_focus_window_in(
     ws_url: &str,
 ) -> Result<()> {
     let cdp_res = cdp_update_and_activate_window(cdp_port, ws_url, None, true);
-    #[cfg(target_os = "macos")]
     {
         let effective_pid = if pid > 0 {
             Some(pid)
         } else {
             singleton_lock_pid(&root_dir.join("profiles").join(profile_id))
         };
+        #[cfg(windows)]
+        if let Some(p) = effective_pid {
+            crate::platform::win::set_windows_hidden(p, false);
+            let _ = std::fs::remove_file(docked_marker_in(root_dir, profile_id));
+            crate::platform::win::raise_windows(p);
+        }
+        #[cfg(target_os = "macos")]
         if let Some(p) = effective_pid {
             let script = format!(
                 "tell application \"System Events\" to set frontmost of first process whose unix id is {p} to true"
             );
-            let _ = Command::new("osascript")
+            let _ = command("osascript")
                 .args(["-e", &script])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -3938,7 +3911,8 @@ pub fn run_cookie_robot_warmup_in(
 }
 
 
-#[cfg(test)]
+// The launcher tests fake Chromium with shell scripts and SingletonLock symlinks.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::control::*;
@@ -4006,9 +3980,7 @@ mod tests {
         assert!(args.contains(&"--timezone=Asia/Ho_Chi_Minh".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--disable-spoofing=")));
         assert!(args.contains(&"--proxy-server=http://127.0.0.1:58123".to_string()));
-        assert!(
-            args.contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string())
-        );
+        assert!(!args.iter().any(|a| a.starts_with("--host-resolver-rules")));
         assert!(args.contains(&"--lang=vi".to_string()));
         assert!(args.contains(&"--accept-lang=vi,vi-VN,en-US,en".to_string()));
         assert!(args.contains(&"-AppleLanguages".to_string()));
@@ -4048,6 +4020,9 @@ mod tests {
             "--disable-component-update",
             "--no-pings",
             "--disable-domain-reliability",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
         ] {
             assert!(args.iter().any(|a| a == flag), "missing {flag}");
         }
@@ -4228,7 +4203,7 @@ mod tests {
         let kernel = tmp.join("not-a-kernel");
         std::fs::write(&kernel, b"nope").unwrap();
 
-        let err = match launch_profile_with_kernel_in(&tmp, &profile, Some(&kernel)).await {
+        let err = match launch_profile_with_kernel_in(&tmp, &profile, Some(&kernel), false).await {
             Ok(_) => panic!("dead proxy must not launch"),
             Err(err) => err,
         };
@@ -4472,6 +4447,7 @@ mod tests {
             cdp_port: 55111,
             ws_url: "ws://127.0.0.1:55111/devtools/browser/abc".to_string(),
             local_proxy_port: None,
+            docked: false,
         };
         assert_eq!(
             info.pinned_tab_cli("76a2aa96", "worker 1"),
@@ -4561,6 +4537,23 @@ mod tests {
     }
 
     #[test]
+    fn restore_tabs_replaces_startup_urls_once_a_session_exists() {
+        let tmp = std::env::temp_dir().join(format!("bon_restore_{}", rand::random::<u32>()));
+        let mut p = Profile::new_default("R", PlatformType::MacOS);
+        p.startup_url = "https://example.com".to_string();
+        let args = |p: &Profile| build_chromium_args_with_extensions(p, None, &tmp, None, &[]);
+        p.restore_tabs = true;
+        assert!(args(&p).iter().any(|a| a == "https://example.com"));
+        std::fs::create_dir_all(tmp.join("Default/Sessions")).unwrap();
+        std::fs::write(tmp.join("Default/Sessions/Session_1"), "").unwrap();
+        assert!(args(&p).iter().any(|a| a == "--restore-last-session"));
+        assert!(!args(&p).iter().any(|a| a == "https://example.com"));
+        p.restore_tabs = false;
+        assert!(!args(&p).iter().any(|a| a == "--restore-last-session"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_launch_lock_is_exclusive_until_dropped() {
         let tmp = std::env::temp_dir().join(format!(
             "bon_launch_lock_{}_{}",
@@ -4571,7 +4564,12 @@ mod tests {
         let held = acquire_profile_launch_lock_in(&tmp, &prof.id).unwrap();
         assert!(acquire_profile_launch_lock_in(&tmp, &prof.id).is_err());
         drop(held);
-        assert!(acquire_profile_launch_lock_in(&tmp, &prof.id).is_ok());
+        // A child another test is spawning holds a copy of the lock's descriptor until its exec.
+        let freed = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            acquire_profile_launch_lock_in(&tmp, &prof.id).is_ok()
+        });
+        assert!(freed);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4593,6 +4591,7 @@ mod tests {
                 cdp_port: 1,
                 ws_url: "ws://127.0.0.1:1/devtools/browser/x".into(),
                 local_proxy_port: None,
+                docked: false,
             })
             .unwrap(),
         )
@@ -4990,7 +4989,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_prefs_dir);
 
         // macOS active display enumeration must return non-empty global work-area rects
-        let displays = macos_active_display_rects();
+        let displays = display_rects();
         assert!(!displays.is_empty());
         assert!(displays[0].2 >= 500 && displays[0].3 >= 360);
         // Primary display work area top Y must account for the macOS menu bar (>= 24px)
@@ -5312,9 +5311,9 @@ mod tests {
         }
         let _ = std::fs::remove_file(flow_file_path_in(&def_root, "ui_test_flow_tmp").unwrap());
         clear_flow_session_cache_in(&def_root, &hist_prof.short_id());
-        assert!(unix_pid_alive(std::process::id()));
-        assert!(!unix_pid_alive(0));
-        assert!(!unix_pid_alive(u32::MAX));
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(u32::MAX));
         let hw_tmp = app_support_dir().join("backups").join(".hw_test_tmp");
         let _ = std::fs::remove_dir_all(&hw_tmp);
         std::fs::create_dir_all(hw_tmp.join("sub_a")).unwrap();
@@ -5361,6 +5360,7 @@ mod tests {
             cdp_port: port,
             ws_url: format!("ws://127.0.0.1:{port}/devtools/browser/sup"),
             local_proxy_port: None,
+            docked: false,
         };
         std::fs::write(
             runtime_file_path_in(sup.root_dir(), &prof.id),
@@ -5377,7 +5377,7 @@ mod tests {
 
         assert!(sup.stop_and_wipe(&prof.id, &sid).is_ok());
         assert!(!sup.contains_owned(&prof.id));
-        assert!(!unix_pid_alive(child_pid));
+        assert!(!pid_alive(child_pid));
         assert!(!p_dir.exists());
     }
 
@@ -5474,7 +5474,7 @@ mod tests {
             "",
         ));
         assert_eq!(code_rot_502, 502);
-        assert_eq!(crate::control::CONTROL_HTTP_ENDPOINTS.len(), 19);
+        assert_eq!(crate::control::CONTROL_HTTP_ENDPOINTS.len(), 21);
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"GET /flows"));
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"POST /profiles/:id/totp"));
         assert!(crate::control::CONTROL_HTTP_ENDPOINTS.contains(&"POST /profiles/:id/screenshot"));
@@ -5510,7 +5510,7 @@ mod tests {
         ws_a.upsert_profile(&p1).unwrap();
         ws_a.upsert_profile(&p2).unwrap();
 
-        // Seed two live runtime files inside `dir_a` (PID = current process so unix_pid_alive == true,
+        // Seed two live runtime files inside `dir_a` (PID = current process so pid_alive == true,
         // closed ephemeral CDP port so cdp_has_open_window == None -> treated as live process).
         let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
@@ -5520,6 +5520,7 @@ mod tests {
             cdp_port: closed_port,
             ws_url: format!("ws://127.0.0.1:{closed_port}/devtools/browser/test"),
             local_proxy_port: None,
+            docked: false,
         })
         .unwrap();
         for p in [&p1, &p2] {
@@ -5654,6 +5655,7 @@ mod tests {
             cdp_port: closed_port,
             ws_url: format!("ws://127.0.0.1:{closed_port}/devtools/browser/c2"),
             local_proxy_port: None,
+            docked: false,
         };
         let pdir = ws.profile_user_data_dir(&p.id).unwrap();
         std::fs::write(
@@ -5701,7 +5703,7 @@ mod tests {
             rt.block_on(engine.handle_http("POST", "/profiles/EngineProf/stop", ""));
         assert_eq!(code_stop, 200, "stop failed: {body_stop}");
         assert!(!sup.contains_owned(&p.id), "attached stop must drain owned supervisor process");
-        assert!(!unix_pid_alive(child_pid));
+        assert!(!pid_alive(child_pid));
         assert!(notify_hits.load(Ordering::SeqCst) >= 1, "UI notify callback must fire on HTTP stop");
 
         // 4. Failed SavedProxy rotation also records last_error in DB
@@ -5846,7 +5848,7 @@ mod tests {
         // 3. Unified graceful stop reaps child and removes bon_runtime.json
         assert!(sup.stop(&ok_prof.id, &ok_prof.short_id()));
         assert!(!sup.contains_owned(&ok_prof.id));
-        assert!(!unix_pid_alive(info1.pid));
+        assert!(!pid_alive(info1.pid));
         assert!(!runtime_file_path_in(&tmp, &ok_prof.id).exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -6281,6 +6283,7 @@ mod tests {
                 cdp_port: closed_p,
                 ws_url: format!("ws://127.0.0.1:{closed_p}/devtools/browser/ext"),
                 local_proxy_port: None,
+                docked: false,
             })
             .unwrap(),
         )
@@ -6538,7 +6541,7 @@ mod tests {
             .await
             .unwrap()
             .expect("immediate restart after stop must wait for teardown and succeed");
-        assert!(unix_pid_alive(r2.pid));
+        assert!(pid_alive(r2.pid));
         assert!(sup_race.contains_owned(&race_prof.id));
         assert!(sup_race.stop(&race_prof.id, &race_prof.short_id()));
 

@@ -2,7 +2,6 @@ use crate::launcher::app_support_dir;
 use crate::models::{BrowserExtension, unix_now};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::sync::LazyLock;
 
@@ -64,16 +63,10 @@ fn crx_update_url(store_id: &str, prod_version: &str) -> String {
     )
 }
 
-/// Computes SHA-256 via macOS CommonCrypto for Chrome 32-char extension IDs (`a-p`).
+/// SHA-256, e.g. for Chrome 32-char extension IDs (`a-p`).
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    unsafe extern "C" {
-        fn CC_SHA256(data: *const core::ffi::c_void, len: u32, md: *mut u8) -> *mut u8;
-    }
-    let len_u32 = u32::try_from(data.len()).expect("sha256 input exceeds 4 GiB");
     let mut out = [0u8; 32];
-    unsafe {
-        let _ = CC_SHA256(data.as_ptr().cast(), len_u32, out.as_mut_ptr());
-    }
+    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
     out
 }
 
@@ -708,6 +701,145 @@ pub fn discover_unpacked_extensions_in(root_dir: &Path) -> Vec<PathBuf> {
 }
 
 
+/// SHA-256 of the key the Chrome Web Store signs every published extension with (`kPublisherKeyHash` in Chromium).
+const WEBSTORE_PUBLISHER_ID: &str = "gbphpckglpmphemnalmbpocejhmmjlae";
+
+/// Length-delimited fields of a protobuf message. Varints are skipped, anything else is an error.
+fn proto_bytes_fields(buf: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let (tag, next) = read_proto_varint(buf, pos)?;
+        let (val, next) = read_proto_varint(buf, next)?;
+        pos = next;
+        match tag & 7 {
+            0 => {}
+            2 => {
+                let end = pos.checked_add(usize::try_from(val).ok()?)?;
+                out.push((tag >> 3, buf.get(pos..end)?));
+                pos = end;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The raw key inside a DER SubjectPublicKeyInfo: ring takes PKCS#1 RSA keys and uncompressed EC points.
+fn spki_key_bits(der: &[u8]) -> Option<&[u8]> {
+    fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, rest) = b.split_first()?;
+        let (&first, rest) = rest.split_first()?;
+        let (len, rest) = if first < 0x80 {
+            (usize::from(first), rest)
+        } else {
+            let n = usize::from(first & 0x7f);
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let (len_bytes, rest) = rest.split_at_checked(n)?;
+            (len_bytes.iter().fold(0usize, |a, &x| (a << 8) | usize::from(x)), rest)
+        };
+        let (value, rest) = rest.split_at_checked(len)?;
+        Some((tag, value, rest))
+    }
+    let (0x30, body, _) = tlv(der)? else { return None };
+    let (0x30, _algorithm, rest) = tlv(body)? else { return None };
+    let (0x03, bits, _) = tlv(rest)? else { return None };
+    bits.strip_prefix(&[0])
+}
+
+/// Checks a CRX3 the way Chrome does: every signature in the header must be valid, one of them must belong
+/// to the extension ID it claims, and for a store download also one to the Web Store itself.
+/// Returns the extension ID.
+pub fn verify_crx3(bytes: &[u8], from_store: bool) -> Result<String> {
+    use ring::signature::{ECDSA_P256_SHA256_ASN1, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey, VerificationAlgorithm};
+    let version = bytes.get(4..8);
+    if !bytes.starts_with(b"Cr24") || version != Some(&[3, 0, 0, 0]) {
+        bail!("Not a signed CRX3 file");
+    }
+    let malformed = || anyhow::anyhow!("Malformed CRX3 header");
+    let len = bytes.get(8..12).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or_else(malformed)?;
+    let (header, archive) = bytes[12..].split_at_checked(len as usize).ok_or_else(malformed)?;
+    let fields = proto_bytes_fields(header).ok_or_else(malformed)?;
+    let signed_header = fields.iter().find(|(n, _)| *n == 10_000).ok_or_else(malformed)?.1;
+    let crx_id: String = proto_bytes_fields(signed_header)
+        .and_then(|f| f.into_iter().find(|(n, v)| *n == 1 && v.len() == 16))
+        .ok_or_else(malformed)?
+        .1
+        .iter()
+        .flat_map(|b| [(b'a' + (b >> 4)) as char, (b'a' + (b & 15)) as char])
+        .collect();
+
+    let mut signed = b"CRX3 SignedData\0".to_vec();
+    signed.extend_from_slice(&(signed_header.len() as u32).to_le_bytes());
+    signed.extend_from_slice(signed_header);
+    signed.extend_from_slice(archive);
+
+    let mut signers = Vec::new();
+    for (field, proof) in &fields {
+        let alg: &dyn VerificationAlgorithm = match field {
+            2 => &RSA_PKCS1_2048_8192_SHA256,
+            3 => &ECDSA_P256_SHA256_ASN1,
+            _ => continue,
+        };
+        let parts = proto_bytes_fields(proof).ok_or_else(malformed)?;
+        let part = |want| parts.iter().find(|(n, _)| *n == want).map(|(_, v)| *v).ok_or_else(malformed);
+        let (key, sig) = (part(1)?, part(2)?);
+        UnparsedPublicKey::new(alg, spki_key_bits(key).ok_or_else(malformed)?)
+            .verify(&signed, sig)
+            .map_err(|_| anyhow::anyhow!("Extension signature is invalid: the file was modified after it was signed"))?;
+        signers.push(pubkey_to_chrome_ext_id(key));
+    }
+    if !signers.contains(&crx_id) {
+        bail!("Extension is not signed by the owner of ID {crx_id}");
+    }
+    if from_store && !signers.iter().any(|s| s == WEBSTORE_PUBLISHER_ID) {
+        bail!("Extension is not signed by the Chrome Web Store");
+    }
+    Ok(crx_id)
+}
+
+/// Installed version from an extension folder's manifest.
+pub fn extension_version_in(root_dir: &Path, ext: &BrowserExtension) -> Option<String> {
+    let dir = if ext.folder_path.trim().is_empty() {
+        root_dir.join("extensions").join(&ext.id)
+    } else {
+        PathBuf::from(ext.folder_path.trim())
+    };
+    let raw = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    manifest.get("version")?.as_str().map(str::to_string)
+}
+
+/// Re-downloads installed Web Store extensions. Returns `(name, old version, new version or error)`.
+/// Refused while a browser runs: replacing the folder breaks the loaded extension.
+pub async fn update_store_extensions_in(
+    root_dir: &Path,
+    exts: Vec<BrowserExtension>,
+) -> Result<Vec<(String, String, std::result::Result<String, String>)>> {
+    let profiles = crate::db::Database::open_at(root_dir)?.list_profiles()?;
+    if profiles.iter().any(|p| crate::launcher::probe_live_runtime_in(root_dir, &p.id).is_some()) {
+        bail!("Stop all running profiles before updating extensions");
+    }
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut out = Vec::new();
+    for ext in exts {
+        let is_store = BrowserExtension::extract_chrome_store_id(ext.source_url.trim()).is_some();
+        let Some(old) = extension_version_in(root_dir, &ext).filter(|_| {
+            is_store && !needs_remote_extension_download_in(root_dir, &ext)
+        }) else {
+            continue;
+        };
+        let res = download_extension_from_url_cancellable_in(root_dir, ext.source_url.trim(), Some(&ext.id), &cancelled)
+            .await
+            .map(|_| extension_version_in(root_dir, &ext).unwrap_or_default())
+            .map_err(|e| format!("{e:#}"));
+        out.push((ext.name, old, res));
+    }
+    Ok(out)
+}
+
 /// Strips the `Cr24` binary header from a Chrome `.crx` (CRX2 or CRX3) archive to expose its inner `.zip` payload.
 pub fn strip_crx_header(bytes: &[u8]) -> Result<&[u8]> {
     if bytes.starts_with(b"PK\x03\x04") {
@@ -979,6 +1111,12 @@ fn pick_icon_badge(name: &str) -> (String, u32) {
     (label, palette[hash % palette.len()])
 }
 
+#[cfg(not(target_os = "macos"))]
+fn macos_clonefile(_src: &Path, _dst: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn macos_clonefile(src: &Path, dst: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -1040,27 +1178,16 @@ fn swap_dir_into_place(stage_dir: &Path, dest_dir: &Path) -> Result<()> {
 
 const MAX_EXTENSION_UNZIPPED_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Refuses zip bombs before `/usr/bin/unzip` writes anything: reads the total size from the zip directory.
+/// Refuses zip bombs before anything is extracted: reads the total size from the zip directory.
 /// shortcut: trusts the declared sizes in the central directory, move to a streaming capped extractor if crafted zips appear.
 pub(crate) fn ensure_unzipped_size_within(zip_path: &Path, cap: u64) -> Result<()> {
-    let out = Command::new("/usr/bin/unzip")
-        .arg("-Zt")
-        .arg(zip_path)
-        .stdin(Stdio::null())
-        .output()
-        .context("Failed to execute /usr/bin/unzip -Zt")?;
-    let total = parse_unzip_total_bytes(&String::from_utf8_lossy(&out.stdout))
+    let total = crate::platform::zip_total_bytes(zip_path)
+        .context("Failed to run the system unzip tool")?
         .context("Invalid or corrupted .zip archive")?;
     if total > cap {
         bail!("Archive expands to {} MB, over the {} MB limit", total >> 20, cap >> 20);
     }
     Ok(())
-}
-
-/// Parses `unzip -Zt` output: "2 files, 1234 bytes uncompressed, 567 bytes compressed: 54.0%".
-fn parse_unzip_total_bytes(out: &str) -> Option<u64> {
-    let line = out.lines().find(|l| l.contains(" bytes uncompressed"))?;
-    line.split(" bytes uncompressed").next()?.rsplit(' ').next()?.parse().ok()
 }
 
 pub(crate) fn copy_dir_filtered(src: &Path, dst: &Path, skip: fn(&str) -> bool) -> Result<()> {
@@ -1169,6 +1296,9 @@ pub fn install_extension_from_bytes_cancellable_in(
     if cancelled.load(Ordering::SeqCst) {
         bail!("Extension download cancelled");
     }
+    if raw_bytes.starts_with(b"Cr24") && raw_bytes.get(4) == Some(&3) {
+        verify_crx3(raw_bytes, false)?;
+    }
     let crx_key_b64 = extract_crx_public_key_b64(raw_bytes, preferred_id);
     let zip_bytes = strip_crx_header(raw_bytes)?;
     let ext_id = preferred_id
@@ -1197,18 +1327,7 @@ pub fn install_extension_from_bytes_cancellable_in(
         return Err(e);
     }
 
-    let status = Command::new("/usr/bin/unzip")
-        .args([
-            "-q",
-            "-o",
-            &tmp_zip.to_string_lossy(),
-            "-d",
-            &stage_dir.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let unzipped = crate::platform::unzip(&tmp_zip, &stage_dir);
     let _ = std::fs::remove_file(&tmp_zip);
 
     if cancelled.load(Ordering::SeqCst) {
@@ -1216,7 +1335,7 @@ pub fn install_extension_from_bytes_cancellable_in(
         bail!("Extension download cancelled");
     }
 
-    if !status.is_ok_and(|s| s.success()) {
+    if !unzipped.unwrap_or(false) {
         let _ = std::fs::remove_dir_all(&stage_dir);
         bail!("Failed to extract archive (must be a valid .CRX or .ZIP extension)");
     }
@@ -1315,6 +1434,12 @@ pub async fn download_extension_from_url_cancellable_in(
     }
     if bytes.is_empty() {
         bail!("Downloaded empty response from store");
+    }
+    if let Some(store_id) = &store_id_opt {
+        let signed_id = verify_crx3(&bytes, true)?;
+        if &signed_id != store_id {
+            bail!("The store returned extension {signed_id} instead of {store_id}");
+        }
     }
     let root_owned = root_dir.to_path_buf();
     let preferred_owned = target_id_override
@@ -1562,19 +1687,62 @@ mod tests {
     use super::*;
     use base64::Engine;
 
+    fn proto_field(num: u64, val: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_proto_varint(&mut out, (num << 3) | 2);
+        push_proto_varint(&mut out, val.len() as u64);
+        out.extend_from_slice(val);
+        out
+    }
+
     #[test]
-    fn zip_size_cap_reads_unzip_totals() {
-        assert_eq!(
-            parse_unzip_total_bytes("1 file, 100000 bytes uncompressed, 114 bytes compressed:  99.9%\n"),
-            Some(100_000)
-        );
-        assert_eq!(parse_unzip_total_bytes("garbage"), None);
+    fn crx3_signature_must_match_content_and_owner() {
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        // SubjectPublicKeyInfo prefix of an uncompressed P-256 point.
+        let mut spki = vec![
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
+            0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        ];
+        spki.extend_from_slice(pair.public_key().as_ref());
+        let build = |id: &[u8], zip: &[u8]| {
+            let signed_header = proto_field(1, id);
+            let mut msg = b"CRX3 SignedData\0".to_vec();
+            msg.extend_from_slice(&(signed_header.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&signed_header);
+            msg.extend_from_slice(zip);
+            let sig = pair.sign(&rng, &msg).unwrap();
+            let proof = [proto_field(1, &spki), proto_field(2, sig.as_ref())].concat();
+            let header = [proto_field(3, &proof), proto_field(10_000, &signed_header)].concat();
+            let mut crx = b"Cr24\x03\0\0\0".to_vec();
+            crx.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            crx.extend_from_slice(&header);
+            crx.extend_from_slice(zip);
+            crx
+        };
+        let id = &sha256_bytes(&spki)[..16];
+        let good = build(id, b"PK\x03\x04data");
+        assert_eq!(verify_crx3(&good, false).unwrap(), pubkey_to_chrome_ext_id(&spki));
+        assert!(verify_crx3(&good, true).unwrap_err().to_string().contains("Chrome Web Store"));
+
+        let mut tampered = good.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(verify_crx3(&tampered, false).unwrap_err().to_string().contains("modified"));
+        assert!(verify_crx3(&build(&[7; 16], b"PK\x03\x04"), false).unwrap_err().to_string().contains("owner"));
+        for cut in 0..good.len() {
+            assert!(verify_crx3(&good[..cut], false).is_err(), "truncated at {cut}");
+        }
+    }
+
+    #[test]
+    fn zip_size_cap_is_enforced() {
         let dir = std::env::temp_dir().join(format!("bon_zipcap_{}", rand::random::<u32>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.bin"), vec![0u8; 100_000]).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.bin"), vec![0u8; 100_000]).unwrap();
         let zip = dir.join("t.zip");
-        let ok = Command::new("/usr/bin/zip").current_dir(&dir).args(["-q", "t.zip", "a.bin"]).status().unwrap();
-        assert!(ok.success());
+        assert!(crate::platform::zip_dir(&dir.join("src"), &zip).unwrap());
         assert!(ensure_unzipped_size_within(&zip, 200_000).is_ok());
         assert!(ensure_unzipped_size_within(&zip, 50_000).is_err());
         let _ = std::fs::remove_dir_all(&dir);

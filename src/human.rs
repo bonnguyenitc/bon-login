@@ -14,16 +14,7 @@ pub enum HumanStep {
     SleepMs(u64),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum DwellKind {
-    /// Feed video, 8–95s.
-    Feed,
-    /// Article, 20–180s.
-    Article,
-    /// Profile page, 3–12s.
-    Profile,
-}
-
+#[cfg(test)]
 const ALLOWED: &[&str] = &[
     "Input.dispatchMouseEvent",
     "Page.getLayoutMetrics",
@@ -31,6 +22,7 @@ const ALLOWED: &[&str] = &[
     "Page.navigate",
 ];
 
+#[cfg(test)]
 pub fn methods_are_passive(steps: &[HumanStep]) -> bool {
     steps.iter().all(|step| match step {
         HumanStep::SleepMs(_) => true,
@@ -66,21 +58,6 @@ pub fn warmup_page(
         params: serde_json::json!({}),
     });
     steps
-}
-
-pub fn dwell_ms(seed: u32, session: u64, kind: DwellKind) -> u64 {
-    let mut rng = rng_for(seed, session, kind as u64);
-    let (lo, hi): (f64, f64) = match kind {
-        DwellKind::Feed => (8.0, 95.0),
-        DwellKind::Article => (20.0, 180.0),
-        DwellKind::Profile => (3.0, 12.0),
-    };
-    let u1 = rng.random::<f64>().clamp(1e-9, 1.0 - 1e-9);
-    let u2 = rng.random::<f64>();
-    let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-    let mid = (lo * hi).sqrt();
-    let seconds = (mid * (0.35 * z).exp()).clamp(lo, hi);
-    (seconds * 1000.0) as u64
 }
 
 /// US-layout key for `ch`: (`code`, `windowsVirtualKeyCode`, needs Shift). `None` = not on the keyboard (IME/paste).
@@ -253,42 +230,6 @@ fn gauss(rng: &mut StdRng) -> f64 {
     let u1 = rng.random::<f64>().clamp(1e-9, 1.0 - 1e-9);
     let u2 = rng.random::<f64>();
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-pub fn click_at(seed: u32, session: u64, x: i32, y: i32, vw: i32, vh: i32) -> Vec<HumanStep> {
-    if vw < 2 || vh < 2 {
-        return Vec::new();
-    }
-    let x = x.clamp(0, vw - 1);
-    let y = y.clamp(0, vh - 1);
-    let mut rng = rng_for(seed, session, 9);
-    let hold = rng.random_range(40..=120);
-    vec![
-        mouse_move(x, y),
-        HumanStep::Call {
-            method: "Input.dispatchMouseEvent",
-            params: serde_json::json!({
-                "type": "mousePressed",
-                "x": x,
-                "y": y,
-                "button": "left",
-                "buttons": 1,
-                "clickCount": 1,
-            }),
-        },
-        HumanStep::SleepMs(hold),
-        HumanStep::Call {
-            method: "Input.dispatchMouseEvent",
-            params: serde_json::json!({
-                "type": "mouseReleased",
-                "x": x,
-                "y": y,
-                "button": "left",
-                "buttons": 0,
-                "clickCount": 1,
-            }),
-        },
-    ]
 }
 
 fn mouse_path(
@@ -495,24 +436,6 @@ mod tests {
         let up: i64 = wheels.iter().filter(|d| **d < 0).sum();
         assert_eq!(down + up, 420 - 160);
         assert!(wheels.len() >= 8);
-    }
-
-    #[test]
-    fn dwell_and_passive_click_stay_in_range() {
-        for kind in [DwellKind::Feed, DwellKind::Article, DwellKind::Profile] {
-            let (lo, hi) = match kind {
-                DwellKind::Feed => (8_000, 95_000),
-                DwellKind::Article => (20_000, 180_000),
-                DwellKind::Profile => (3_000, 12_000),
-            };
-            for session in 0..12 {
-                let ms = dwell_ms(99, session, kind);
-                assert!((lo..=hi).contains(&ms), "{ms} {kind:?}");
-            }
-        }
-        let click = click_at(3, 1, 10, 10, 200, 200);
-        assert!(methods_are_passive(&click));
-        assert!(!click.is_empty());
     }
 
     #[test]

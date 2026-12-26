@@ -697,7 +697,7 @@ pub fn render_profile_table(
                                                 Button::new("drawer-focus-win")
                                                     .with_variant(BonTheme::outline_blue(cx))
                                                     .xsmall()
-                                                    .label("\u{1002ab} Focus")
+                                                    .label(crate::ui::theme::sf_label("\u{1002ab} Focus"))
                                                     .on_click(cx.listener(move |app, _, _, cx| {
                                                         app.focus_profile_browser(&pid_focus, cx);
                                                     }))
@@ -706,7 +706,7 @@ pub fn render_profile_table(
                                                 Button::new("drawer-human-type")
                                                     .with_variant(BonTheme::outline_blue(cx))
                                                     .xsmall()
-                                                    .label("\u{100a7c} Human Type")
+                                                    .label(crate::ui::theme::sf_label("\u{100a7c} Human Type"))
                                                     .on_click(cx.listener(move |app, _, _, cx| {
                                                         app.type_clipboard_as_human(&pid_type, cx);
                                                     }))
@@ -715,7 +715,7 @@ pub fn render_profile_table(
                                                 Button::new("drawer-screenshot")
                                                     .with_variant(BonTheme::outline_blue(cx))
                                                     .xsmall()
-                                                    .label("\u{100241} Screenshot")
+                                                    .label(crate::ui::theme::sf_label("\u{100241} Screenshot"))
                                                     .on_click(cx.listener(move |app, _, _, cx| {
                                                         app.capture_profile_screenshot(
                                                             &pid_shot, cx,
@@ -738,7 +738,7 @@ pub fn render_profile_table(
                                                 Button::new("drawer-rotate-proxy")
                                                     .with_variant(BonTheme::outline_blue(cx))
                                                     .xsmall()
-                                                    .label("\u{1002af} Rotate IP")
+                                                    .label(crate::ui::theme::sf_label("\u{1002af} Rotate IP"))
                                                     .on_click(cx.listener(move |app, _, _, cx| {
                                                         app.rotate_profile_proxy_ip(&pid_rot, cx);
                                                     }))
@@ -755,7 +755,7 @@ pub fn render_profile_table(
                                                         .w_full()
                                                         .with_variant(BonTheme::row_action(cx))
                                                         .xsmall()
-                                                        .label("\u{1002e2} Tags & 2FA")
+                                                        .label(crate::ui::theme::sf_label("\u{1002e2} Tags & 2FA"))
                                                         .on_click(cx.listener(
                                                             move |app, _, window, cx| {
                                                                 app.open_quick_meta_modal(
@@ -773,7 +773,7 @@ pub fn render_profile_table(
                                                         .w_full()
                                                         .with_variant(BonTheme::row_action(cx))
                                                         .xsmall()
-                                                        .label("\u{100284} Agent Flows")
+                                                        .label(crate::ui::theme::sf_label("\u{100284} Agent Flows"))
                                                         .on_click(cx.listener(
                                                             move |app, _, window, cx| {
                                                                 app.open_agent_flows_modal(
@@ -798,7 +798,7 @@ pub fn render_profile_table(
                                                         .with_variant(BonTheme::row_action(cx))
                                                         .xsmall()
                                                         .disabled(is_prof_running)
-                                                        .label("\u{1002af} Clean Cache")
+                                                        .label(crate::ui::theme::sf_label("\u{1002af} Clean Cache"))
                                                         .on_click(cx.listener(
                                                             move |app, _, _, cx| {
                                                                 app.request_delete(
@@ -818,7 +818,7 @@ pub fn render_profile_table(
                                                         .with_variant(BonTheme::outline_danger(cx))
                                                         .xsmall()
                                                         .disabled(is_prof_running)
-                                                        .label("\u{100211} Wipe Data")
+                                                        .label(crate::ui::theme::sf_label("\u{100211} Wipe Data"))
                                                         .on_click(cx.listener(
                                                             move |app, _, _, cx| {
                                                                 app.request_delete(
@@ -987,7 +987,7 @@ fn build_profile_popup_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("\u{1002e2}   Bookmarks, Tags & 2FA").on_click(move |_, window, cx| {
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1002e2}   Bookmarks, Tags & 2FA")).on_click(move |_, window, cx| {
                 let pid = pid_meta.clone();
                 app_meta.update(cx, |app, cx| {
                     app.open_quick_meta_modal(Some(pid), window, cx);
@@ -996,7 +996,7 @@ fn build_profile_popup_menu(
         );
     if has_totp {
         menu = menu.item(
-            PopupMenuItem::new("\u{1003a0}   Copy 2FA Code").on_click(move |_, _, cx| {
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1003a0}   Copy 2FA Code")).on_click(move |_, _, cx| {
                 app_totp.update(cx, |app, cx| {
                     app.copy_profile_totp(&pid_totp, cx);
                 });
@@ -1006,7 +1006,7 @@ fn build_profile_popup_menu(
     menu = menu
         .separator()
         .item(
-            PopupMenuItem::new("\u{1002ab}   Focus Browser Window")
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1002ab}   Focus Browser Window"))
                 .disabled(!is_running)
                 .on_click(move |_, _, cx| {
                     app_focus.update(cx, |app, cx| {
@@ -1015,7 +1015,7 @@ fn build_profile_popup_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("\u{100a7c}   Human-Type Clipboard")
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{100a7c}   Human-Type Clipboard"))
                 .disabled(!is_running)
                 .on_click(move |_, _, cx| {
                     app_type.update(cx, |app, cx| {
@@ -1024,7 +1024,7 @@ fn build_profile_popup_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("\u{100241}   Capture Screenshot")
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{100241}   Capture Screenshot"))
                 .disabled(!is_running)
                 .on_click(move |_, _, cx| {
                     app_shot.update(cx, |app, cx| {
@@ -1033,7 +1033,7 @@ fn build_profile_popup_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("\u{1002af}   Rotate Proxy IP")
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1002af}   Rotate Proxy IP"))
                 .disabled(!has_rotate_url)
                 .on_click(move |_, _, cx| {
                     app_rot.update(cx, |app, cx| {
@@ -1043,7 +1043,7 @@ fn build_profile_popup_menu(
         );
     menu.separator()
         .item(
-            PopupMenuItem::new("\u{1002e6}   Cookie Robot (Warm-up)").on_click(move |_, window, cx| {
+            PopupMenuItem::new(crate::ui::theme::sf_label("\u{1002e6}   Cookie Robot (Warm-up)")).on_click(move |_, window, cx| {
             let pid = pid_robot.clone();
             app_robot.update(cx, |app, cx| {
                 app.open_cookie_robot_modal(Some(pid), window, cx);
@@ -1065,7 +1065,7 @@ fn build_profile_popup_menu(
         }),
     )
     .item(
-        PopupMenuItem::new("\u{100284}   Agent Flows (Playbooks)").on_click(move |_, window, cx| {
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{100284}   Agent Flows (Playbooks)")).on_click(move |_, window, cx| {
             let pid = pid_flow.clone();
             app_flow.update(cx, |app, cx| {
                 app.open_agent_flows_modal(Some(pid), window, cx);
@@ -1073,7 +1073,7 @@ fn build_profile_popup_menu(
         }),
     )
     .item(
-        PopupMenuItem::new("\u{100a7c}   Copy Agent CLI").on_click(
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{100a7c}   Copy Agent CLI")).on_click(
             move |_, _, cx| {
                 app_agent.update(cx, |app, cx| {
                     app.copy_agent_browser_cli(&pid_agent, cx);
@@ -1082,7 +1082,7 @@ fn build_profile_popup_menu(
         ),
     )
     .item(
-        PopupMenuItem::new("\u{100263}   Copy Pinned-Tab CLI").on_click(move |_, _, cx| {
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{100263}   Copy Pinned-Tab CLI")).on_click(move |_, _, cx| {
             app_pin.update(cx, |app, cx| {
                 app.copy_pinned_tab_cli(&pid_pin, cx);
             });
@@ -1090,7 +1090,7 @@ fn build_profile_popup_menu(
     )
     .separator()
     .item(
-        PopupMenuItem::new("\u{10023b}   Import cookies").on_click(
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{10023b}   Import cookies")).on_click(
             move |_, window, cx| {
                 app_import_cookies.update(cx, |app, cx| {
                     app.open_edit_cookies_view(&pid_import_cookies, window, cx);
@@ -1099,7 +1099,7 @@ fn build_profile_popup_menu(
         ),
     )
     .item(
-        PopupMenuItem::new("\u{10023d}   Export cookies").on_click(
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{10023d}   Export cookies")).on_click(
             move |_, _, cx| {
                 app_cookies.update(cx, |app, cx| {
                     app.export_profile_cookies_json(&pid_cookies, cx);
@@ -1108,7 +1108,7 @@ fn build_profile_popup_menu(
         ),
     )
     .item(
-        PopupMenuItem::new("\u{10023d}   Export Backup (.zip)")
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{10023d}   Export Backup (.zip)"))
             .disabled(is_busy)
             .on_click(move |_, _, cx| {
                 app_zip.update(cx, |app, cx| {
@@ -1118,7 +1118,7 @@ fn build_profile_popup_menu(
     )
     .separator()
     .item(
-        PopupMenuItem::new("\u{100add}   Clone (1-click)")
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{100add}   Clone (1-click)"))
             .on_click(move |_, window, cx| {
                 app_clone.update(cx, |app, cx| {
                     app.clone_profile(&pid_clone, window, cx);
@@ -1126,14 +1126,14 @@ fn build_profile_popup_menu(
             }),
     )
     .item(
-        PopupMenuItem::new("\u{100add}   Clone Multiple...").on_click(move |_, window, cx| {
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{100add}   Clone Multiple...")).on_click(move |_, window, cx| {
             app_bclone.update(cx, |app, cx| {
                 app.open_clone_modal(&pid_bclone, window, cx);
             });
         }),
     )
     .item(
-        PopupMenuItem::new("\u{100241}   Copy ID").on_click(
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{100241}   Copy ID")).on_click(
             move |_, _, cx| {
                 app_copy_id.update(cx, |app, cx| {
                     app.copy_profile_id(&pid_copy_id, cx);
@@ -1152,7 +1152,7 @@ fn build_profile_popup_menu(
     )
     .separator()
     .item(
-        PopupMenuItem::new("\u{1002af}   Clean Disk Cache")
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{1002af}   Clean Disk Cache"))
             .disabled(is_busy)
             .on_click(move |_, _, cx| {
                 let pid = pid_clean.clone();
@@ -1162,7 +1162,7 @@ fn build_profile_popup_menu(
             }),
     )
     .item(
-        PopupMenuItem::new("\u{100211}   Wipe Browser Data")
+        PopupMenuItem::new(crate::ui::theme::sf_label("\u{100211}   Wipe Browser Data"))
             .disabled(is_busy)
             .on_click(move |_, _, cx| {
                 let pid = pid_wipe.clone();

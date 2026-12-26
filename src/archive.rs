@@ -3,7 +3,6 @@ use crate::extensions::copy_dir_filtered;
 use crate::models::Profile;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn is_chromium_ephemeral_entry(name: &str) -> bool {
     crate::launcher::is_chromium_cache_entry(name)
@@ -13,6 +12,7 @@ fn is_chromium_ephemeral_entry(name: &str) -> bool {
                 | "SingletonSocket"
                 | "SingletonCookie"
                 | "DevToolsActivePort"
+                | "lockfile"
                 | "RunningChromeVersion"
                 | ".bon_launch.lock"
         )
@@ -75,13 +75,8 @@ pub fn export_profile_archive_zip_in(
             .context("Failed to stage profile data for export")?;
     }
 
-    let status = Command::new("/usr/bin/zip")
-        .current_dir(&stage_dir)
-        .args(["-r", "-q", &tmp_zip_path.to_string_lossy(), "."])
-        .status()
-        .context("Failed to execute /usr/bin/zip")?;
-
-    if !status.success() {
+    let zipped = crate::platform::zip_dir(&stage_dir, &tmp_zip_path).context("Failed to run the system zip tool")?;
+    if !zipped {
         let _ = std::fs::remove_file(&tmp_zip_path);
         bail!("Failed to create profile backup archive (.zip)");
     }
@@ -112,17 +107,7 @@ pub fn import_profile_archive_zip_in(
     let _stage_guard = StageDirGuard(stage_dir.clone());
     crate::extensions::ensure_unzipped_size_within(zip_path, MAX_ARCHIVE_UNZIPPED_BYTES)?;
 
-    let status = Command::new("/usr/bin/unzip")
-        .args([
-            "-q",
-            "-o",
-            &zip_path.to_string_lossy(),
-            "-d",
-            &stage_dir.to_string_lossy(),
-        ])
-        .status()
-        .context("Failed to execute /usr/bin/unzip")?;
-    if !status.success() {
+    if !crate::platform::unzip(zip_path, &stage_dir).context("Failed to run the system unzip tool")? {
         bail!("Invalid or corrupted .zip archive");
     }
 

@@ -1,4 +1,5 @@
 pub mod flow_builder;
+pub mod live_view;
 pub mod popup_modals;
 pub mod profile_list;
 pub mod profile_modal;
@@ -56,6 +57,7 @@ gpui_kit::actions!(
         SwitchToProfilesAction,
         SwitchToProxiesAction,
         SwitchToExtensionsAction,
+        SwitchToLiveAction,
         StopAllProfilesAction,
         LaunchOrStopSelectedAction,
         CopyAgentCliSelectedAction,
@@ -94,6 +96,7 @@ pub enum WorkspaceView {
     Proxies,
     EditProfile,
     Extensions,
+    Live,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +293,9 @@ pub struct BonLoginApp {
     pub batch_move_group_input: Entity<InputState>,
     pub new_tag_input: Entity<InputState>,
     pub active_view: WorkspaceView,
+    pub live_tiles: HashMap<String, Entity<live_view::LiveTile>>,
+    /// Profile shown alone in the Live view; `None` shows the grid.
+    pub live_solo: Option<String>,
     pub modal: Option<ProfileModalState>,
     pub batch_prefix_input: Entity<InputState>,
     pub batch_selected_group: String,
@@ -302,6 +308,8 @@ pub struct BonLoginApp {
     pub saved_arrange_prefs: ArrangePrefs,
     pub arrange_size_input: Entity<InputState>,
     pub saved_flows: Vec<crate::flows::AgentFlow>,
+    pub schedules: Vec<crate::schedule::Schedule>,
+    pub updating_extensions: bool,
     pub http_api_task: Option<tokio::task::AbortHandle>,
     pub http_api_port: Option<u16>,
     pub selected_disk_usage: String,
@@ -361,7 +369,7 @@ impl BonLoginApp {
         let kernel_info = locate_chromium_kernel();
 
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("\u{1002ab}  Search... (⌘F)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::ui::theme::sf_label(if cfg!(target_os = "macos") { "\u{1002ab}  Search... (⌘F)" } else { "\u{1002ab}  Search... (Ctrl+F)" })));
 
         let batch_prefix_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -395,7 +403,7 @@ impl BonLoginApp {
         });
         let free_proxy_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("\u{1002ab}  Search IP, country, city, ISP, source...")
+                .placeholder(crate::ui::theme::sf_label("\u{1002ab}  Search IP, country, city, ISP, source..."))
         });
 
         let ext_url_input = cx.new(|cx| {
@@ -482,6 +490,22 @@ impl BonLoginApp {
                 let _ = crate::db::save_window_bounds_in(&root, cur);
             });
         });
+
+        // A browser that outlives BonLogin must not stay hidden.
+        cx.on_app_quit(|app, _| {
+            let hidden: Vec<_> = app
+                .running_profiles()
+                .into_iter()
+                .filter(|(p, info)| info.docked && !app.supervisor.contains_owned(&p.id))
+                .collect();
+            let root = app.workspace_root.clone();
+            async move {
+                for (p, info) in hidden {
+                    let _ = crate::launcher::cdp_focus_window_in(&root, &p.id, info.pid, info.cdp_port, &info.ws_url);
+                }
+            }
+        })
+        .detach();
 
         let monitor_sup = supervisor.clone();
         cx.spawn(async move |this, cx| {
@@ -629,18 +653,22 @@ impl BonLoginApp {
             batch_move_group_input,
             new_tag_input,
             active_view: WorkspaceView::Profiles,
+            live_tiles: HashMap::new(),
+            live_solo: None,
             modal: None,
             batch_prefix_input,
             batch_selected_group: initial_group,
             batch_proxy_group: "None".to_string(),
             batch_count_input,
-            batch_os: PlatformType::MacOS,
+            batch_os: PlatformType::HOST,
             batch_brand: BrowserBrand::Chrome,
             arrange_display_idx: saved_arrange_prefs.display_idx,
             arrange_preset_idx: saved_arrange_prefs.preset_idx,
             saved_arrange_prefs,
             arrange_size_input,
             saved_flows,
+            schedules: Vec::new(),
+            updating_extensions: false,
             http_api_task: None,
             http_api_port: None,
             selected_disk_usage,

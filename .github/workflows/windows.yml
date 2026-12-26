@@ -1,0 +1,58 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      BONLOGIN_DATA_DIR: ${{ github.workspace }}\smoke
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo test
+      - run: scripts/build-release.ps1
+        shell: pwsh
+      - name: Launch and stop a real profile
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
+          npm install -g agent-browser@0.41.2
+          $cli = 'dist\BonLogin\bon-login.exe'
+          & $cli kernel install
+          & $cli profile create Smoke --url https://example.com
+          & $cli launch Smoke
+          $p = & $cli list | ConvertFrom-Json
+          if (-not $p[0].running) { throw 'profile is not running' }
+          & $cli agent Smoke snapshot -i
+          & $cli stop Smoke
+          $p = & $cli list | ConvertFrom-Json
+          if ($p[0].running) { throw 'profile is still running' }
+          if (Get-Process chrome -ErrorAction SilentlyContinue | Where-Object Path -like '*smoke*') { throw 'orphan browser' }
+          & $cli profile export-zip Smoke
+          & $cli ext add hlkenndednhfkekhgcdicdfddnkalmdm
+      - name: Desktop app stays open
+        shell: pwsh
+        run: |
+          $app = Start-Process dist\BonLogin\BonLogin.exe -PassThru
+          Start-Sleep 10
+          if ($app.HasExited) { throw "BonLogin.exe exited with $($app.ExitCode)" }
+          Stop-Process $app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BonLogin-windows-x64
+          path: dist/BonLogin-windows-x64.zip

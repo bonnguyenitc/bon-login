@@ -29,15 +29,17 @@
 
 ## Why BonLogin?
 
+Checked against public changelogs and docs in December 2026. Donut Browser and CloakBrowser also patch the engine in C++, so engine-level spoofing alone is not unique to BonLogin.
+
 | Capability | Electron Antidetect Browsers | Stock Playwright / CDP | **BonLogin (Rust + GPUI)** |
 | :--- | :--- | :--- | :--- |
 | **UI & Supervisor Memory** | 450–900 MB (Chromium UI + Node.js) | N/A (CLI only) | **~35 MB (Native Rust + Metal GPUI)** |
-| **Fingerprint Spoofing** | JS wrapper injection (`Object.defineProperty` leaks) | Unpatched Chromium | **C++ Blink / V8 / Skia (`fingerprint-chromium` 148)** |
+| **Fingerprint Spoofing** | Varies: engine-level (Donut, CloakBrowser) or JS injection | Unpatched Chromium | **C++ Blink / V8 / Skia (`fingerprint-chromium` 148)** |
 | **WebGPU / WebGL on Apple Silicon** | Often software-rendered or mismatched | Default | **Hardware Metal Passthrough (`--disable-spoofing=gpu`) or Seed GPU** |
 | **Authenticated Proxies (`user:pass`)** | MV3 extension hacks or external binaries | Context-only limits | **In-process Tokio `LocalProxyTunnel` (HTTP & SOCKS5 `0x03`)** |
-| **DNS & WebRTC Leak Protection** | Optional / inconsistent | None | **Fail-Closed GeoIP + `--host-resolver-rules` + UDP lock** |
-| **CDP Stealth (`Runtime.enable`)** | Detected when automation attaches | Flagged by Cloudflare / CreepJS | **C++ patched `Runtime.enable` + Stealth Guardrails** |
-| **Control Surfaces** | GUI or Paid Cloud API | Code only | **120fps Desktop UI + Full Headless CLI + Local HTTP API** |
+| **DNS & WebRTC Leak Protection** | Varies | None | **Fail-Closed GeoIP + country lock + UDP lock** |
+| **CDP Stealth (`Runtime.enable`)** | Detected when automation attaches | Flagged by Cloudflare / CreepJS | **C++ patched `Runtime.enable` + `cdp_guard` relay (hides the stack-capture timing leak) + Stealth Guardrails** |
+| **Control Surfaces** | GUI, local API; browser automation is often a paid plan | Code only | **120fps Desktop UI + Full Headless CLI + Local HTTP API + MCP, all free** |
 
 ---
 
@@ -49,11 +51,17 @@
 - **Per-Vector Spoofing Toggles:** Independently toggle C++ noise for **Canvas**, **WebGL**, **AudioContext**, **Fonts**, and **ClientRects**, or switch WebGL to **Apple Metal Native Passthrough** (`--disable-spoofing=gpu`).
 - **Visual Identity & Multi-Tab Startup:** Automatically colors each Chromium profile's toolbar/avatar to match its row dot in BonLogin (`[#id4] Profile Name`) and supports launching multiple startup URLs per profile.
 
+### Account Safety Pins
+- **Kernel pin:** the first launch pins a profile to its browser kernel. Installing a newer one never moves an account with history; change it yourself in `Edit Profile > Kernel` or with `--kernel <name|latest>`.
+- **Country lock:** the first proxied launch records the exit country. If the proxy later exits elsewhere, launch is blocked before Chromium starts. `--country-lock <CC|auto|off>`.
+- **Signed extensions:** Chrome Web Store downloads must carry valid developer and Web Store signatures. `bon-login ext update` re-checks them on every update.
+- **Reopen last tabs:** off by default, per profile (`--restore-tabs on`).
+
 ### 2. Zero-Leak Network, Proxy Manager & Fail-Closed GeoIP
 - **In-Process `LocalProxyTunnel` (`src/proxy_tunnel.rs`):**
   - Binds an ephemeral local loopback listener (`127.0.0.1:<port>`) per active profile with a 10-second upstream handshake timeout and automatic `JoinSet` socket cleanup on exit.
   - Supports upstream **HTTP/HTTPS** (`Proxy-Authorization: Basic`) and **SOCKS5** (`RFC 1928/1929` username/password auth).
-  - Forces **`ATYP = 0x03` (Domain Name)** on SOCKS5 and passes `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` to Chromium so zero DNS queries ever leak from macOS.
+  - Forces **`ATYP = 0x03` (Domain Name)** on SOCKS5 and the HTTP tunnel receives hostnames via CONNECT, so no local DNS (no `--host-resolver-rules`: Chromium 148 flags it as unsupported).
 - **Fail-Closed Pre-Launch Check (`src/geoip.rs`):**
   - Before Chromium spawns, BonLogin probes egress IP, Country, and Timezone *through the profile's own tunnel* (`ipwho.is` → `ipinfo.io` → `ip-api.com`, 8s timeout).
   - If the proxy is dead or misconfigured, launch aborts immediately (**Fail-Closed**).
@@ -69,6 +77,7 @@
 - **Cookie Robot (Auto Warm-up):** Automatically visits preset or custom URLs (Google, YouTube, Reddit, Amazon, etc.), scrolls naturally with human dwell times, and saves accumulated cookies.
 - **Built-in 2FA TOTP Authenticator:** Generates live 6-digit RFC 6238 TOTP codes (`Base32` or `otpauth://`) with countdown timers; 1-click copies and human-types the code (`cdp_type_as_human`) into the focused browser input—or broadcasts 2FA across all running browsers at once.
 - **Bookmarks Bar Manager:** Manage per-profile Bookmarks Bar items from the UI (`Overview`, `Bookmarks` tab, `Quick Meta`, or `Detail` drawer). Clicking a bookmark chip on a running profile navigates the active tab immediately.
+- **Live View (one window for every running browser):** Profiles launched from the app open as live tiles inside BonLogin instead of separate windows. Each profile is still its own Chromium process with its own user-data-dir, proxy tunnel and fingerprint; only its real window is hidden. Click, scroll, drag and type (Vietnamese Telex and other input methods included) go to the tile you are in. **Expand** shows one profile at full size with tabs and an address bar. No `Runtime.enable` or `Emulation.*`.
 - **Window Tile & Grid Arranger (`Browser.setWindowBounds`):** Tile all or selected running browsers across any connected macOS display (`Auto Fit`, `2×1`, `2×2`, `3×2`, `4×2`, or custom `W,H`) using pure Browser-domain CDP—zero `Emulation.*` viewport leaks.
 - **Clipboard Sync & Human Typing (`Input.dispatchKeyEvent`):** Bypass paste-blocking forms by typing clipboard text character-by-character into one or all running browsers simultaneously.
 - **Backups, CSV Bulk I/O, Disk Cache Cleaner & Trash Bin:**
@@ -116,7 +125,7 @@
 |                    adryfish/fingerprint-chromium (macOS 148)                      |
 |  --fingerprint=<seed>  --no-first-run                                            |
 |  --no-pings --disable-breakpad --disable-background-networking                    |
-|  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"                      |
+|  --proxy-server=http://127.0.0.1:<tunnel_port>  (hostnames resolved remotely)    |
 +-------------------------------------------+---------------------------------------+
                                             |
                     DevToolsActivePort (ws://127.0.0.1:<port>/devtools/browser/...)
@@ -165,7 +174,20 @@ cargo run
 open target/release/BonLogin.app
 ```
 
-> **Automatic Kernel Installer:** If `adryfish/fingerprint-chromium` is not installed yet, click **Download Kernel** in the bottom-left sidebar (or run `bon-login kernel install`) to automatically download, mount, extract, and unquarantine (`xattr -cr`) `Chromium.app` (`148.0.7778.215`).
+### Windows 10 / 11 (x64)
+
+```powershell
+# Needs the Rust MSVC toolchain and the Windows SDK. Creates dist\BonLogin-windows-x64.zip
+.\scripts\build-release.ps1
+```
+
+The package holds two copies of one program: `BonLogin.exe` is the desktop app, `bon-login.exe` is the CLI (and MCP server). Data lives in `%LOCALAPPDATA%\com.bonlogin.app`. Differences from macOS:
+
+- Flow `cmd` steps run in PowerShell instead of `sh`, so flows with shell steps are not portable between the two systems.
+- Kernel 150 can be installed with `bon-login kernel install --version 150`. 148 stays the default because upstream has open reports of 150 crashing on canvas readback.
+- The desktop app needs a Direct3D 11 adapter.
+
+> **Automatic Kernel Installer (SHA-256 checked):** If `adryfish/fingerprint-chromium` is not installed yet, click **Download Kernel** in the bottom-left sidebar (or run `bon-login kernel install`) to automatically download, mount, extract, and unquarantine (`xattr -cr`) `Chromium.app` (`148.0.7778.215`).
 
 ---
 
@@ -176,6 +198,11 @@ open target/release/BonLogin.app
 - **`▶️ Flows (N)`:** Opens the **Agent Flow Playbooks** modal to replay saved DOM automation flows (`flows/*.json`), pass `{{var}}` overrides, or save a profile's recorded steps as a reusable flow. **`✎ Builder`** (or the pencil on a saved flow) opens the drag-and-drop **Flow Builder**: drag blocks (browser actions, HTTP, files, regex/JSON, shell, if/else/loop/foreach/break) from the palette into the step list, drag steps to reorder (an if/loop/foreach moves with its body), click a step to edit its arguments and output `{{var}}`, and `▶ Run` it on the selected profile with a live step highlight and the failed step marked red. Every edit saves to the same `flows/<name>.json` that `bon-login flow add/run` use; variables and CSV still come from the Flows modal.
 - **`🖥️ Arrange (N)`:** Opens the **Window Tile & Grid Arranger** modal to tile all (or checked) running browsers across any monitor (`Auto Fit`, `2×1`, `2×2`, `3×2`, `4×2`, or custom `Width,Height`).
 - **`⚡ Quick add`:** Batch-create up to 50 profiles at once with custom name prefixes, OS (`Windows 11` / `Mac OS` / `Linux`), browser brand (`Chrome` / `Edge`), group assignment, and round-robin proxy selection.
+
+- **`Live` (sidebar, `⌘4`):** The Live view. Launching a profile from the Profiles table opens it here.
+  - **`Expand`** resizes the page to fill the view, so text is sharp and native dropdowns, right-click menus and file dialogs open in place. In the grid those native menus open near the tile's top-left corner instead.
+  - **`Show window`** brings back the real browser window, for extension popups and permission prompts. **`Hide window`** returns it to the Live view. `Arrange` and Focus also bring real windows back.
+  - In a tile: `⌘T` new tab, `⌘W` close tab, `⌘R` reload, `⌘[` / `⌘]` back/forward, `⌘L` address bar (expanded).
 
 ### 2. Profiles Workspace (`Local` | `Groups` | `Trash`)
 - **Toolbar Actions:** Search by name/ID/IP/tag/note/seed, **`🧹 Clean Cache`**, **`📊 Import CSV`**, **`📤 Export CSV`**, **`📥 Import JSON`**, and **`📥 Import .zip`**.
@@ -209,7 +236,7 @@ The `bon-login` binary is a dual-mode executable: running `bon-login` with no ar
 bon-login list [--group <group>] [--search <query>]
 
 # Launch profile(s) with fail-closed GeoIP check & auto-connect agent-browser
-bon-login launch <id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>]
+bon-login launch <id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>] [--docked]
 
 # Gracefully stop running profile(s) and flush SQLite cookies to disk
 bon-login stop <id|name|--group <g>|--all>
@@ -220,8 +247,11 @@ bon-login sync <id|name>
 # Tile all running browser windows into a non-overlapping screen grid
 bon-login arrange [--size <W,H>]
 
-# Bring a running profile's browser window to the front on macOS
+# Bring a running profile's browser window to the front (also un-docks it)
 bon-login focus <id|name>
+
+# Hide the real browser window(s); they keep running and show in the app's Live view
+bon-login dock <id|name|--group <g>|--all>
 
 # Human-type text character-by-character via CDP Input.dispatchKeyEvent
 bon-login type <id|name> <text...>
@@ -252,6 +282,13 @@ bon-login profile create "TikTok US 01" \
   --gpu seed --canvas on --audio on --font on --rects on \
   --window-size 1920,1080 --startup-url "https://seller-us.tiktok.com" \
   --bookmarks "Seller Center|https://seller-us.tiktok.com,Analytics|https://ads.tiktok.com"
+
+# Reuse settings: templates never contain the proxy, cookies, notes or 2FA secret
+bon-login profile template list | save <template> <id|name> | delete <template>
+bon-login profile create "Shop 02" --template <template>        # also batch-create
+
+# Pins and session behaviour
+bon-login profile update <id> --kernel <name|latest> --country-lock <CC|auto|off> --restore-tabs <on|off>
 
 # Update single, group, or all profiles
 bon-login profile update <id|name|--group <g>|--all> [same flags as create]
@@ -284,13 +321,33 @@ bon-login profile trash [list | restore <id|--all> | empty]
 bon-login profile delete <id|name|--group <g>|--all> [--permanent]
 ```
 
+### Kernels, Schedules & MCP
+```bash
+bon-login kernel list
+bon-login kernel install [--version <v>] [--force]
+bon-login kernel add <browser_binary_or_.app> [--name <n>] [--engine adryfish|cloak]
+
+# Runs while the desktop app, `bon-login serve` or `bon-login schedule run` is open.
+# Browsers a scheduled run opened are closed when it ends.
+bon-login schedule add <flow> <id|name|group:<g>|all> <--every 30m|6h|1d | --daily HH:MM>
+bon-login schedule list | remove <id> | enable <id> | disable <id> | run
+
+# MCP server on stdio for Claude, Cursor, Codex and other clients
+bon-login mcp config
+claude mcp add bonlogin -- bon-login mcp
+```
+
+`kernel add` only points at a browser you installed yourself. CloakBrowser needs its own license key, and its license requires an OEM agreement to ship it inside a product.
+
+MCP tools act on one profile per call, go through the same Stealth Guardrails as `bon-login agent`, and cannot delete profiles or export secrets.
+
 ### Proxy, Group, Tag, Extension & Kernel CLI
 ```bash
 # Proxy Pool Manager
 bon-login proxy list [--tag <tag>]
 bon-login proxy free [--protocol socks5|http] [--country <CC>] [--search <q>] [--limit <n>] [--verify] [--save] [--tag <t>]
 bon-login proxy add "socks5://user:pass@1.2.3.4:1080|https://api.rot.local/ip" --tag "US" --expire 30d
-bon-login proxy update <id|name|--tag <t>|--all> [--name <n>] [--tag <t>] [--expire <days_or_date|none>] [--rotate-url <url|none>]
+bon-login proxy update <id|name|--tag <t>|--all> [--name <n>] [--proxy <host:port:user:pass|socks5://...>] [--tag <t>] [--expire <days_or_date|none>] [--rotate-url <url|none>]
 bon-login proxy check <id|name|--tag <t>|--all>
 bon-login proxy rotate <id|name|--tag <t>|--all>
 bon-login proxy extend <id|name|--tag <t>|--all> <days|0|clear>
@@ -419,6 +476,8 @@ Toggle **`🔌 Local API`** in the top header bar or run `bon-login serve [--por
 | `GET /proxies/free` | Discover and live-check up to 30 free public proxies |
 | `POST /profiles/<id\|name>/launch` | Launch profile via supervisor and return `{pid, cdp_port, ws_url}` |
 | `POST /profiles/<id\|name>/stop` | Gracefully stop running profile and flush cookies |
+| `POST /profiles/<id\|name>/dock` | Hide the real browser window (shown in the Live view) |
+| `POST /profiles/<id\|name>/focus` | Show the real browser window in front |
 | `POST /profiles/<id\|name>/rotate-proxy` | Trigger proxy IP rotation webhook and return new `GeoInfo` |
 | `POST /profiles/<id\|name>/clean-cache` | Clean Chromium disk cache for a stopped profile |
 | `POST /profiles/<id\|name>/type` | Human-type raw request body into the active browser input |

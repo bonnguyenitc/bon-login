@@ -1,6 +1,13 @@
 [env]
 RUSTC_BOOTSTRAP = "1"
-CFLAGS = "-O3 -mcpu=apple-m1"
+CFLAGS_aarch64_apple_darwin = "-O3 -mcpu=apple-m1"
 
-[build]
-rustflags = ["-Zcrate-attr=feature(result_option_map_or_default)", "-Ctarget-cpu=apple-m1"]
+[target.'cfg(all())']
+rustflags = ["-Zcrate-attr=feature(result_option_map_or_default)"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-Ctarget-cpu=apple-m1"]
+
+# Static CRT: the packaged Windows app needs no Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]

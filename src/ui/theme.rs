@@ -96,7 +96,11 @@ impl BonTheme {
 
     /// macOS Monospace Font Family for tabular IDs, IPs, ports, seeds, and TOTP codes
     pub const fn font_mono() -> &'static str {
-        "SF Mono"
+        if cfg!(windows) { "Consolas" } else { "SF Mono" }
+    }
+
+    pub const fn font_ui() -> &'static str {
+        if cfg!(windows) { "Segoe UI" } else { "SF Pro" }
     }
 
     /// Apple System Blue (`#0A84FF`)
@@ -268,55 +272,133 @@ impl BonTheme {
     }
 }
 
-/// Apple SF Symbols (`SF Pro` Private Use Area glyphs on macOS).
+/// Picks the SF Symbol on macOS and a Segoe UI Symbol/Emoji character elsewhere, where SF Pro does not exist.
+const fn sf(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { other }
+}
+
+/// A label that starts with an SF Symbol literal, with the symbol swapped off macOS.
+pub fn sf_label(label: &str) -> SharedString {
+    if cfg!(target_os = "macos") {
+        return label.to_string().into();
+    }
+    label.chars().map(|c| other_symbol(c).map_or_else(|| c.to_string(), str::to_string)).collect::<String>().into()
+}
+
+fn other_symbol(c: char) -> Option<&'static str> {
+    Some(match c {
+            '\u{10017c}' => "+",
+            '\u{10017d}' => "−",
+            '\u{100185}' => "✓",
+            '\u{100184}' => "✕",
+            '\u{1001aa}' => "🌐",
+            '\u{10096e}' => "🧩",
+            '\u{1002e6}' => "⚡",
+            '\u{100216}' => "📁",
+            '\u{100211}' => "🗑",
+            '\u{10020a}' => "✎",
+            '\u{100306}' => "☰",
+            '\u{1008cc}' => "⚙",
+            '\u{100148}' => "↻",
+            '\u{1002af}' => "⟳",
+            '\u{100127}' => "↑",
+            '\u{100128}' => "↓",
+            '\u{10023b}' => "⇪",
+            '\u{10023d}' => "⇩",
+            '\u{100284}' => "▶",
+            '\u{1006f7}' => "■",
+            '\u{100360}' => "…",
+            '\u{100241}' => "⧉",
+            '\u{100add}' => "⊞",
+            '\u{10018a}' => "›",
+            '\u{100315}' => "☁",
+            '\u{100263}' => "🔗",
+            '\u{100a7c}' => "⌨",
+            '\u{10079b}' => "🛡",
+            '\u{100063}' => "✔",
+            '\u{100001}' => "✖",
+            '\u{100175}' => "ⓘ",
+            '\u{1001ff}' => "⚠",
+            '\u{1008fa}' => "⌘",
+            '\u{10097a}' => "🖥",
+            '\u{100249}' => "📅",
+            '\u{1008d4}' => "⏱",
+            '\u{1002e2}' => "🏷",
+            '\u{1003db}' => "◨",
+            '\u{1003a0}' => "🔒",
+            '\u{10025f}' => "🔖",
+            '\u{1002ab}' => "🔍",
+            '\u{100688}' => "👤",
+            '\u{100906}' => "🌐",
+        _ => return None,
+    })
+}
+
+/// Apple SF Symbols (`SF Pro` Private Use Area glyphs) and their stand-ins on other systems.
 pub struct SfSymbol;
 
 impl SfSymbol {
-    pub const PLUS: &'static str = "\u{10017c}";
-    pub const MINUS: &'static str = "\u{10017d}";
-    pub const CHECKMARK: &'static str = "\u{100185}";
-    pub const XMARK: &'static str = "\u{100184}";
-    pub const GLOBE: &'static str = "\u{1001aa}";
-    pub const PUZZLEPIECE_EXTENSION_FILL: &'static str = "\u{10096e}";
-    pub const BOLT_FILL: &'static str = "\u{1002e6}";
-    pub const FOLDER_FILL: &'static str = "\u{100216}";
-    pub const TRASH: &'static str = "\u{100211}";
-    pub const PENCIL: &'static str = "\u{10020a}";
-    pub const SLIDER_HORIZONTAL_3: &'static str = "\u{100306}";
-    pub const GEARSHAPE_FILL: &'static str = "\u{1008cc}";
-    pub const ARROW_CLOCKWISE: &'static str = "\u{100148}";
-    pub const ARROW_TRIANGLE_2_CIRCLEPATH: &'static str = "\u{1002af}";
-    pub const ARROW_UP: &'static str = "\u{100127}";
-    pub const ARROW_DOWN: &'static str = "\u{100128}";
-    pub const ARROW_UP_DOC: &'static str = "\u{10023b}";
-    pub const ARROW_DOWN_DOC: &'static str = "\u{10023d}";
-    pub const PLAY_FILL: &'static str = "\u{100284}";
-    pub const STOP_FILL: &'static str = "\u{1006f7}";
-    pub const ELLIPSIS: &'static str = "\u{100360}";
-    pub const DOC_ON_DOC: &'static str = "\u{100241}";
-    pub const PLUS_SQUARE_ON_SQUARE: &'static str = "\u{100add}";
-    pub const CHEVRON_RIGHT: &'static str = "\u{10018a}";
-    pub const ICLOUD_AND_ARROW_UP: &'static str = "\u{100315}";
-    pub const LINK: &'static str = "\u{100263}";
-    pub const TERMINAL: &'static str = "\u{100a7c}";
-    pub const CHECKMARK_SHIELD: &'static str = "\u{10079b}";
-    pub const CHECKMARK_CIRCLE_FILL: &'static str = "\u{100063}";
-    pub const XMARK_CIRCLE_FILL: &'static str = "\u{100001}";
-    pub const INFO_CIRCLE_FILL: &'static str = "\u{100175}";
-    pub const EXCLAMATIONMARK_TRIANGLE_FILL: &'static str = "\u{1001ff}";
-    pub const APPLE_LOGO: &'static str = "\u{1008fa}";
-    pub const PC: &'static str = "\u{10097a}";
-    pub const CALENDAR: &'static str = "\u{100249}";
-    pub const CLOCK_ARROW_CIRCLEPATH: &'static str = "\u{1008d4}";
-    pub const TAG_FILL: &'static str = "\u{1002e2}";
-    pub const SIDEBAR_RIGHT: &'static str = "\u{1003db}";
-    pub const LOCK_FILL: &'static str = "\u{1003a0}";
-    pub const BOOKMARK_FILL: &'static str = "\u{10025f}";
+    pub const PLUS: &'static str = sf("\u{10017c}", "+");
+    pub const MINUS: &'static str = sf("\u{10017d}", "−");
+    pub const CHECKMARK: &'static str = sf("\u{100185}", "✓");
+    pub const XMARK: &'static str = sf("\u{100184}", "✕");
+    pub const GLOBE: &'static str = sf("\u{1001aa}", "🌐");
+    pub const PUZZLEPIECE_EXTENSION_FILL: &'static str = sf("\u{10096e}", "🧩");
+    pub const BOLT_FILL: &'static str = sf("\u{1002e6}", "⚡");
+    pub const FOLDER_FILL: &'static str = sf("\u{100216}", "📁");
+    pub const TRASH: &'static str = sf("\u{100211}", "🗑");
+    pub const PENCIL: &'static str = sf("\u{10020a}", "✎");
+    pub const SLIDER_HORIZONTAL_3: &'static str = sf("\u{100306}", "☰");
+    pub const GEARSHAPE_FILL: &'static str = sf("\u{1008cc}", "⚙");
+    pub const ARROW_CLOCKWISE: &'static str = sf("\u{100148}", "↻");
+    pub const ARROW_TRIANGLE_2_CIRCLEPATH: &'static str = sf("\u{1002af}", "⟳");
+    pub const ARROW_UP: &'static str = sf("\u{100127}", "↑");
+    pub const ARROW_DOWN: &'static str = sf("\u{100128}", "↓");
+    pub const ARROW_UP_DOC: &'static str = sf("\u{10023b}", "⇪");
+    pub const ARROW_DOWN_DOC: &'static str = sf("\u{10023d}", "⇩");
+    pub const PLAY_FILL: &'static str = sf("\u{100284}", "▶");
+    pub const STOP_FILL: &'static str = sf("\u{1006f7}", "■");
+    pub const ELLIPSIS: &'static str = sf("\u{100360}", "…");
+    pub const DOC_ON_DOC: &'static str = sf("\u{100241}", "⧉");
+    pub const PLUS_SQUARE_ON_SQUARE: &'static str = sf("\u{100add}", "⊞");
+    pub const CHEVRON_RIGHT: &'static str = sf("\u{10018a}", "›");
+    pub const ICLOUD_AND_ARROW_UP: &'static str = sf("\u{100315}", "☁");
+    pub const LINK: &'static str = sf("\u{100263}", "🔗");
+    pub const TERMINAL: &'static str = sf("\u{100a7c}", "⌨");
+    pub const CHECKMARK_SHIELD: &'static str = sf("\u{10079b}", "🛡");
+    pub const CHECKMARK_CIRCLE_FILL: &'static str = sf("\u{100063}", "✔");
+    pub const XMARK_CIRCLE_FILL: &'static str = sf("\u{100001}", "✖");
+    pub const INFO_CIRCLE_FILL: &'static str = sf("\u{100175}", "ⓘ");
+    pub const EXCLAMATIONMARK_TRIANGLE_FILL: &'static str = sf("\u{1001ff}", "⚠");
+    pub const APPLE_LOGO: &'static str = sf("\u{1008fa}", "⌘");
+    pub const PC: &'static str = sf("\u{10097a}", "🖥");
+    pub const CALENDAR: &'static str = sf("\u{100249}", "📅");
+    pub const CLOCK_ARROW_CIRCLEPATH: &'static str = sf("\u{1008d4}", "⏱");
+    pub const TAG_FILL: &'static str = sf("\u{1002e2}", "🏷");
+    pub const SIDEBAR_RIGHT: &'static str = sf("\u{1003db}", "◨");
+    pub const LOCK_FILL: &'static str = sf("\u{1003a0}", "🔒");
+    pub const BOOKMARK_FILL: &'static str = sf("\u{10025f}", "🔖");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BonTheme, Duration};
+    use super::{BonTheme, Duration, other_symbol};
+
+    /// A new SF Symbol literal without a stand-in would render as an empty box on Windows.
+    #[test]
+    fn every_sf_symbol_in_the_ui_has_a_stand_in() {
+        for src in [
+            include_str!("actions.rs"), include_str!("flow_builder.rs"), include_str!("live_view.rs"), include_str!("mod.rs"),
+            include_str!("popup_modals.rs"), include_str!("profile_list.rs"), include_str!("profile_modal.rs"),
+            include_str!("render_layout.rs"), include_str!("theme.rs"), include_str!("workspace_views.rs"),
+        ] {
+            for part in src.split("\\u{10").skip(1) {
+                let Some(code) = part.split('}').next().filter(|c| c.len() == 4) else { continue };
+                let c = u32::from_str_radix(&format!("10{code}"), 16).ok().and_then(char::from_u32).unwrap();
+                assert!(other_symbol(c).is_some(), "no stand-in for \\u{{10{code}}}");
+            }
+        }
+    }
 
     #[test]
     fn test_motion_tokens_invariants() {

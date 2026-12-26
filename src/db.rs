@@ -1,5 +1,5 @@
 use crate::models::{
-    BrowserBrand, BrowserExtension, GeoInfo, GpuSpoofMode, IpKind, IpPolicy, PlatformType, Profile,
+    BrowserBrand, BrowserExtension, GeoInfo, GpuSpoofMode, IpPolicy, PlatformType, Profile,
     TrustStage,
     ProxyConfig, ProxyProtocol, SavedProxy, unix_now,
 };
@@ -18,6 +18,7 @@ const WORKSPACE_SUBDIRS: &[&str] = &[
     "backups",
     "flows",
     "downloads",
+    "templates",
 ];
 
 pub fn ensure_workspace_subdirs(dir: &Path) {
@@ -27,7 +28,8 @@ pub fn ensure_workspace_subdirs(dir: &Path) {
 }
 
 pub fn system_app_data_dir() -> PathBuf {
-    dirs::data_dir()
+    // Local, not Roaming, AppData on Windows: browser profiles are gigabytes. Same folder as before on macOS.
+    dirs::data_local_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Library/Application Support")))
         .unwrap_or_else(std::env::temp_dir)
         .join("com.bonlogin.app")
@@ -205,7 +207,8 @@ const PROFILE_SELECT: &str = "SELECT
     spoof_canvas, spoof_audio, spoof_font, spoof_client_rects,
     window_size, custom_timezone, custom_locale, geo_latency_ms,
     tags, totp_secret, deleted_at, proxy_change_ip_url,
-    ip_policy, geo_quality, trust_stage, seeded_at
+    ip_policy, geo_quality, trust_stage, seeded_at,
+    kernel, home_country, restore_tabs
  FROM profiles";
 
 impl Database {
@@ -777,8 +780,19 @@ impl Database {
         ] {
             self.add_column_idempotent(alter)?;
         }
+        self.ensure_pin_schema()?;
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ip_reputation (
+            "CREATE TABLE IF NOT EXISTS schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                flow TEXT NOT NULL,
+                target TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at INTEGER NOT NULL,
+                last_run_at INTEGER,
+                last_status TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS ip_reputation (
                 ip TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,
                 checked_at INTEGER NOT NULL
@@ -792,6 +806,103 @@ impl Database {
             );",
         )?;
         Ok(())
+    }
+
+    fn ensure_pin_schema(&self) -> anyhow::Result<()> {
+        if self.conn.prepare("SELECT kernel, home_country, restore_tabs FROM profiles LIMIT 0").is_ok() {
+            return Ok(());
+        }
+        // One transaction: accounts with history keep the kernel and country they already show to websites,
+        // and a crash between the two steps would lose that forever.
+        self.conn.execute_batch("SAVEPOINT bon_pins;")?;
+        let migrated = (|| -> anyhow::Result<()> {
+            for alter in [
+                "ALTER TABLE profiles ADD COLUMN kernel TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE profiles ADD COLUMN home_country TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE profiles ADD COLUMN restore_tabs INTEGER NOT NULL DEFAULT 0",
+            ] {
+                self.add_column_idempotent(alter)?;
+            }
+            if let Some(k) = crate::kernel::list_kernels().into_iter().next() {
+                self.conn.execute(
+                    "UPDATE profiles SET kernel = ?1 WHERE last_launched_at IS NOT NULL",
+                    [k.version_label],
+                )?;
+            }
+            self.conn.execute(
+                "UPDATE profiles SET home_country = geo_country
+                 WHERE last_launched_at IS NOT NULL AND proxy_host IS NOT NULL AND LENGTH(geo_country) = 2",
+                [],
+            )?;
+            Ok(())
+        })();
+        self.conn.execute_batch(if migrated.is_ok() {
+            "RELEASE SAVEPOINT bon_pins;"
+        } else {
+            "ROLLBACK TO SAVEPOINT bon_pins; RELEASE SAVEPOINT bon_pins;"
+        })?;
+        migrated
+    }
+
+    /// Remembers what a successful launch showed to websites. Values the user or an earlier launch set stay.
+    pub fn pin_after_launch(
+        &self,
+        profile_id: &str,
+        kernel: Option<&str>,
+        country: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if let Some(k) = kernel {
+            self.conn.execute(
+                "UPDATE profiles SET kernel = ?1 WHERE id = ?2 AND kernel IN ('', 'latest')",
+                params![k, profile_id],
+            )?;
+        }
+        if let Some(c) = country.filter(|c| c.len() == 2) {
+            self.conn.execute(
+                "UPDATE profiles SET home_country = ?1 WHERE id = ?2 AND home_country IN ('', 'auto')",
+                params![c.to_ascii_uppercase(), profile_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn template_path(&self, name: &str) -> anyhow::Result<PathBuf> {
+        let clean = crate::flows::sanitize_flow_name(name)?;
+        Ok(self.root_dir.join("templates").join(format!("{clean}.json")))
+    }
+
+    pub fn list_templates(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.root_dir.join("templates"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".json")?.to_string()))
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn save_template(&self, name: &str, profile: &Profile) -> anyhow::Result<String> {
+        let path = self.template_path(name)?;
+        let json = serde_json::to_string_pretty(&profile.as_template())?;
+        std::fs::create_dir_all(self.root_dir.join("templates"))?;
+        crate::extensions::replace_file_atomically(&path, json.as_bytes())?;
+        Ok(path.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+    }
+
+    pub fn load_template(&self, name: &str) -> anyhow::Result<Profile> {
+        let raw = std::fs::read_to_string(self.template_path(name)?)
+            .with_context(|| format!("Template '{name}' not found"))?;
+        serde_json::from_str(&raw).with_context(|| format!("Template '{name}' is damaged"))
+    }
+
+    pub fn delete_template(&self, name: &str) -> anyhow::Result<()> {
+        std::fs::remove_file(self.template_path(name)?).with_context(|| format!("Template '{name}' not found"))
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn add_profile_activity(
@@ -1007,6 +1118,9 @@ impl Database {
                     .map(TrustStage::from_cli)
                     .unwrap_or_default(),
                 seeded_at: row.get::<_, Option<i64>>(39).ok().flatten(),
+                kernel: row.get(40)?,
+                home_country: row.get(41)?,
+                restore_tabs: row.get::<_, i64>(42)? != 0,
                 startup_url: row.get(20)?,
                 notes: row.get(21)?,
                 totp_secret,
@@ -1068,7 +1182,8 @@ impl Database {
                 geo_ip, geo_country, geo_timezone, geo_locale, geo_accept_lang, geo_latency_ms,
                 startup_url, notes, created_at, last_launched_at,
                 tags, totp_secret, deleted_at, proxy_change_ip_url,
-                ip_policy, geo_quality, trust_stage, seeded_at
+                ip_policy, geo_quality, trust_stage, seeded_at,
+                kernel, home_country, restore_tabs
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
@@ -1078,7 +1193,8 @@ impl Database {
                 ?23, ?24, ?25, ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32,
                 ?33, ?34, ?35, ?36,
-                ?37, ?38, ?39, ?40
+                ?37, ?38, ?39, ?40,
+                ?41, ?42, ?43
             )
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
@@ -1115,7 +1231,11 @@ impl Database {
                 totp_secret = excluded.totp_secret,
                 proxy_change_ip_url = excluded.proxy_change_ip_url,
                 ip_policy = excluded.ip_policy,
-                geo_quality = excluded.geo_quality",
+                geo_quality = excluded.geo_quality,
+                -- An editor opened before the first launch must not wipe what that launch pinned.
+                kernel = CASE WHEN excluded.kernel = '' THEN kernel ELSE excluded.kernel END,
+                home_country = CASE WHEN excluded.home_country = '' THEN home_country ELSE excluded.home_country END,
+                restore_tabs = excluded.restore_tabs",
         )?;
         stmt.execute(params![
             profile.id,
@@ -1158,6 +1278,9 @@ impl Database {
             geo_quality,
             profile.trust_stage.as_cli_str(),
             profile.seeded_at,
+            profile.kernel,
+            profile.home_country,
+            i64::from(profile.restore_tabs),
         ])?;
         if !profile.group_tag.trim().is_empty() {
             let _ = self.insert_group(profile.group_tag.trim());
@@ -1673,6 +1796,32 @@ impl Database {
         })
     }
 
+    /// Profiles hold a copy of their proxy, so an edited saved proxy must be pushed to every profile
+    /// on the old `(protocol, host, port, username)`. Their cached geo is dropped: it described the old exit.
+    pub fn repoint_profiles_proxy(&self, old: &ProxyConfig, new: &ProxyConfig) -> anyhow::Result<usize> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "UPDATE profiles
+                 SET proxy_protocol = ?1, proxy_host = ?2, proxy_port = ?3, proxy_username = ?4,
+                     proxy_password = ?5, geo_ip = NULL, geo_country = NULL, geo_timezone = NULL,
+                     geo_locale = NULL, geo_accept_lang = NULL, geo_latency_ms = NULL, geo_quality = NULL
+                 WHERE proxy_protocol = ?6 AND proxy_host = ?7 AND proxy_port = ?8
+                   AND proxy_username IS ?9",
+            )?
+            .execute(params![
+                new.protocol.as_str(),
+                new.host,
+                new.port,
+                new.username.as_deref(),
+                new.password.as_deref(),
+                old.protocol.as_str(),
+                old.host,
+                old.port,
+                old.username.as_deref(),
+            ])?)
+    }
+
     pub fn delete_proxy(&self, proxy_id: &str) -> anyhow::Result<()> {
         let mut stmt = self
             .conn
@@ -1836,6 +1985,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::IpKind;
 
     #[test]
     fn test_stale_upsert_keeps_trash_state() {
@@ -2158,6 +2308,21 @@ mod tests {
                 .is_none()
         );
 
+        // Editing a saved proxy's connection follows to its profile only, and drops the stale geo.
+        let moved = ProxyConfig {
+            host: "gw2.resi.example".to_string(),
+            password: Some("pw2".to_string()),
+            ..sp_us.config.clone()
+        };
+        assert_eq!(ws.repoint_profiles_proxy(&sp_us.config, &moved).unwrap(), 1);
+        let reloaded = ws.list_profiles().unwrap();
+        let got_us = reloaded.iter().find(|p| p.id == p_us.id).unwrap();
+        let px = got_us.proxy.as_ref().unwrap();
+        assert_eq!((px.host.as_str(), px.password.as_deref()), ("gw2.resi.example", Some("pw2")));
+        assert!(got_us.resolved_geo.is_none());
+        let got_jp = reloaded.iter().find(|p| p.id == p_jp.id).unwrap();
+        assert_eq!(got_jp.proxy.as_ref().unwrap().host, "gw.resi.example");
+
         // 3. Atomic Workspace::clone_profiles copies saved cookies AND bookmarks
         let src_bms = vec![
             ("Shop".to_string(), "https://shop.example.com".to_string()),
@@ -2252,6 +2417,74 @@ mod tests {
         crate::flows::save_flow_to_path(&fl_path, &mut fl).unwrap();
         assert!(db.delete_flow("temp_flow").unwrap());
         assert!(!db.delete_flow("temp_flow").unwrap());
+    }
+
+    #[test]
+    fn first_launch_pins_kernel_and_country_and_stale_editors_keep_them() {
+        let db = Database::open_in_memory().unwrap();
+        let stale = Profile::new_default("P", PlatformType::Windows);
+        db.upsert_profile(&stale).unwrap();
+        db.pin_after_launch(&stale.id, Some("chromium-148"), Some("us")).unwrap();
+        db.pin_after_launch(&stale.id, Some("chromium-150"), Some("DE")).unwrap();
+        db.upsert_profile(&stale).unwrap();
+        let get = || db.list_profiles().unwrap().into_iter().find(|p| p.id == stale.id).unwrap();
+        let mut p = get();
+        assert_eq!((p.pinned_kernel(), p.locked_country()), (Some("chromium-148"), Some("US")));
+
+        p.kernel = Profile::KERNEL_LATEST.to_string();
+        p.set_country_lock("AUTO").unwrap();
+        p.restore_tabs = true;
+        db.upsert_profile(&p).unwrap();
+        db.pin_after_launch(&p.id, Some("chromium-150"), Some("DE")).unwrap();
+        let mut p = get();
+        assert_eq!((p.pinned_kernel(), p.locked_country(), p.restore_tabs), (Some("chromium-150"), Some("DE"), true));
+        p.set_country_lock("off").unwrap();
+        db.upsert_profile(&p).unwrap();
+        db.pin_after_launch(&p.id, None, Some("FR")).unwrap();
+        assert_eq!(get().locked_country(), None);
+        assert!(p.set_country_lock("USA").is_err());
+    }
+
+    #[test]
+    fn profiles_with_history_are_pinned_by_the_migration() {
+        let db = Database::open_in_memory().unwrap();
+        for name in ["used", "fresh"] {
+            db.upsert_profile(&Profile::new_default(name, PlatformType::MacOS)).unwrap();
+        }
+        db.conn
+            .execute_batch(
+                "ALTER TABLE profiles DROP COLUMN kernel; ALTER TABLE profiles DROP COLUMN home_country;
+                 ALTER TABLE profiles DROP COLUMN restore_tabs;
+                 UPDATE profiles SET geo_country = 'JP', proxy_host = 'h';
+                 UPDATE profiles SET last_launched_at = 5 WHERE name = 'used';",
+            )
+            .unwrap();
+        db.ensure_pin_schema().unwrap();
+        let country = |name: &str| -> String {
+            db.conn.query_row("SELECT home_country FROM profiles WHERE name = ?1", [name], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((country("used").as_str(), country("fresh").as_str()), ("JP", ""));
+    }
+
+    #[test]
+    fn templates_carry_settings_but_no_identity_or_secrets() {
+        let db = Database::open_in_memory().unwrap();
+        let mut src = Profile::new_default("Src", PlatformType::Windows);
+        src.totp_secret = "SECRET".into();
+        src.notes = "note".into();
+        src.group_tag = "Ads".into();
+        src.spoof_audio = false;
+        src.proxy = ProxyConfig::parse_flexible("1.2.3.4:80:u:hunter2").unwrap();
+        assert_eq!(db.save_template("My tpl", &src).unwrap(), "My_tpl");
+        let raw = std::fs::read_to_string(db.root_dir().join("templates/My_tpl.json")).unwrap();
+        assert!(!raw.contains("SECRET") && !raw.contains("hunter2") && !raw.contains(&src.id));
+        assert_eq!(db.list_templates(), ["My_tpl"]);
+        let t = db.load_template("My tpl").unwrap();
+        let (a, b) = (Profile::from_template(&t, "A"), Profile::from_template(&t, "B"));
+        assert!(a.id != b.id && a.seed != src.seed && a.proxy.is_none());
+        assert_eq!((a.group_tag.as_str(), a.spoof_audio, a.os_platform), ("Ads", false, PlatformType::Windows));
+        db.delete_template("My tpl").unwrap();
+        assert!(db.load_template("My tpl").is_err());
     }
 
     #[test]

@@ -17,6 +17,9 @@ impl PlatformType {
         }
     }
 
+    /// The system BonLogin runs on: the only fingerprint a real, unspoofed GPU can match.
+    pub const HOST: Self = if cfg!(windows) { Self::Windows } else { Self::MacOS };
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::MacOS => "macOS",
@@ -1115,6 +1118,14 @@ pub struct Profile {
     pub resolved_geo: Option<GeoInfo>,
     #[serde(default)]
     pub ip_policy: IpPolicy,
+    /// Installed kernel this profile stays on: empty until the first launch pins one, `latest` to pin again.
+    #[serde(default)]
+    pub kernel: String,
+    /// Country the proxy exit must stay in: empty or `auto` learns it at the next launch, `off` disables the check.
+    #[serde(default)]
+    pub home_country: String,
+    #[serde(default)]
+    pub restore_tabs: bool,
     #[serde(default)]
     pub trust_stage: TrustStage,
     #[serde(default)]
@@ -1166,6 +1177,9 @@ impl Profile {
             proxy: None,
             resolved_geo: None,
             ip_policy: IpPolicy::Any,
+            kernel: String::new(),
+            home_country: String::new(),
+            restore_tabs: false,
             trust_stage: TrustStage::New,
             seeded_at: None,
             startup_url: "https://browserscan.net".to_string(),
@@ -1175,6 +1189,60 @@ impl Profile {
             last_launched_at: None,
             deleted_at: None,
         }
+    }
+
+    pub const KERNEL_LATEST: &'static str = "latest";
+    pub const COUNTRY_AUTO: &'static str = "auto";
+    pub const COUNTRY_OFF: &'static str = "off";
+
+    pub fn pinned_kernel(&self) -> Option<&str> {
+        Some(self.kernel.as_str()).filter(|k| !k.is_empty() && *k != Self::KERNEL_LATEST)
+    }
+
+    pub fn locked_country(&self) -> Option<&str> {
+        Some(self.home_country.as_str())
+            .filter(|c| !c.is_empty() && *c != Self::COUNTRY_AUTO && *c != Self::COUNTRY_OFF)
+    }
+
+    /// Accepts `auto`, `off` or a two-letter country code.
+    pub fn set_country_lock(&mut self, raw: &str) -> Result<(), String> {
+        let v = raw.trim();
+        self.home_country = match v.to_ascii_lowercase().as_str() {
+            "auto" => Self::COUNTRY_AUTO.to_string(),
+            "off" => Self::COUNTRY_OFF.to_string(),
+            _ if v.len() == 2 && v.bytes().all(|b| b.is_ascii_alphabetic()) => v.to_ascii_uppercase(),
+            _ => return Err(format!("country lock must be auto, off or a two-letter code, got '{v}'")),
+        };
+        Ok(())
+    }
+
+    /// The reusable settings of a profile. Identity, secrets and the proxy stay behind: two accounts
+    /// sharing them would be linked.
+    pub fn as_template(&self) -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            proxy: None,
+            resolved_geo: None,
+            kernel: String::new(),
+            home_country: if self.home_country == Self::COUNTRY_OFF { self.home_country.clone() } else { String::new() },
+            trust_stage: TrustStage::New,
+            seeded_at: None,
+            notes: String::new(),
+            totp_secret: String::new(),
+            last_launched_at: None,
+            deleted_at: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn from_template(template: &Self, name: impl Into<String>) -> Self {
+        let mut p = template.as_template();
+        p.id = uuid::Uuid::new_v4().to_string();
+        p.name = name.into();
+        p.created_at = unix_now();
+        p.reseed();
+        p
     }
 
     pub fn set_seed(&mut self, new_seed: u32) {
@@ -1196,7 +1264,7 @@ impl Profile {
         self.brand_version = self.brand.version_for_seed(self.seed).to_string();
         self.hardware_concurrency = os.optimal_cores_for_seed(self.seed);
         self.window_size = os.default_window_size().to_string();
-        if os != PlatformType::MacOS && self.gpu_spoofing == GpuSpoofMode::NativePassthrough {
+        if os != PlatformType::HOST && self.gpu_spoofing == GpuSpoofMode::NativePassthrough {
             self.gpu_spoofing = GpuSpoofMode::SeedGenerated;
         }
     }
@@ -1224,6 +1292,10 @@ impl Profile {
         copy.created_at = unix_now();
         copy.last_launched_at = None;
         copy.deleted_at = None;
+        copy.kernel = String::new();
+        if copy.home_country != Self::COUNTRY_OFF {
+            copy.home_country = String::new();
+        }
         copy
     }
 
@@ -1246,8 +1318,8 @@ impl Profile {
         if !self.spoof_client_rects {
             disabled.push("clientrects");
         }
-        // Apple Metal passthrough on a Windows/Linux fingerprint reports the Mac GPU.
-        if self.os_platform == PlatformType::MacOS
+        // Passthrough on another system's fingerprint reports this machine's GPU.
+        if self.os_platform == PlatformType::HOST
             && self.gpu_spoofing == GpuSpoofMode::NativePassthrough
         {
             disabled.push("gpu");
@@ -1260,8 +1332,11 @@ impl Profile {
     }
 
     pub fn gpu_coherence_warning(&self) -> Option<&'static str> {
-        (self.os_platform != PlatformType::MacOS)
-            .then_some("Native GPU passthrough only matches macOS profiles")
+        (self.os_platform != PlatformType::HOST).then_some(if cfg!(windows) {
+            "Native GPU passthrough only matches Windows profiles"
+        } else {
+            "Native GPU passthrough only matches macOS profiles"
+        })
     }
 
     pub fn seed_locale(&self) -> &str {
@@ -1563,6 +1638,9 @@ pub struct RuntimeInfo {
     pub cdp_port: u16,
     pub ws_url: String,
     pub local_proxy_port: Option<u16>,
+    /// Real window hidden, shown only in the Live view. Read from the `bon_docked` marker, never stored.
+    #[serde(skip)]
+    pub docked: bool,
 }
 
 impl RuntimeInfo {
@@ -1837,28 +1915,9 @@ fn decode_base32(input: &str) -> Option<Vec<u8>> {
 }
 
 fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
-    unsafe extern "C" {
-        fn CCHmac(
-            algorithm: u32,
-            key: *const core::ffi::c_void,
-            key_length: usize,
-            data: *const core::ffi::c_void,
-            data_length: usize,
-            mac_out: *mut core::ffi::c_void,
-        );
-    }
-    const K_CC_HMAC_ALG_SHA1: u32 = 0;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
     let mut out = [0u8; 20];
-    unsafe {
-        CCHmac(
-            K_CC_HMAC_ALG_SHA1,
-            key.as_ptr().cast(),
-            key.len(),
-            message.as_ptr().cast(),
-            message.len(),
-            out.as_mut_ptr().cast(),
-        );
-    }
+    out.copy_from_slice(ring::hmac::sign(&key, message).as_ref());
     out
 }
 
@@ -1954,6 +2013,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_disabled_spoofing_csv() {
         let mut p = Profile::new_default("Test Mac", PlatformType::MacOS);
         assert_eq!(p.disabled_spoofing_csv(), None);
@@ -1970,6 +2030,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_windows_native_gpu_is_not_passthrough() {
         let mut p = Profile::new_default("Win", PlatformType::Windows);
         p.gpu_spoofing = GpuSpoofMode::NativePassthrough;
@@ -1981,6 +2042,16 @@ mod tests {
         p.os_platform = PlatformType::MacOS;
         assert_eq!(p.disabled_spoofing_csv().as_deref(), Some("gpu"));
         assert_eq!(p.gpu_coherence_warning(), None);
+    }
+
+    #[test]
+    fn native_gpu_passes_through_only_on_the_host_platform() {
+        for os in [PlatformType::MacOS, PlatformType::Windows, PlatformType::Linux] {
+            let mut p = Profile::new_default("P", os);
+            p.gpu_spoofing = GpuSpoofMode::NativePassthrough;
+            assert_eq!(p.disabled_spoofing_csv().is_some(), os == PlatformType::HOST);
+            assert_eq!(p.gpu_coherence_warning().is_none(), os == PlatformType::HOST);
+        }
     }
 
     #[test]
@@ -2210,6 +2281,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_profile_coherence_invariants_preserve_macos_gpu_and_guard_windows_mismatch() {
         let mut p = Profile::new_default("Mac Pro", PlatformType::MacOS);
         p.gpu_spoofing = GpuSpoofMode::NativePassthrough;
@@ -2233,6 +2305,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_profile_editor_draft_coherence_macos_gpu_manual_seed_and_cores_override() {
         let mut orig = Profile::new_default("Mac Studio", PlatformType::MacOS);
         orig.seed = 1302;

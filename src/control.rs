@@ -7,7 +7,7 @@ use crate::models::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -172,6 +172,22 @@ pub fn parse_profile_cli_flags(
                 })?;
                 idx += 2;
             }
+            "--kernel" => {
+                let v = next_val()?.trim();
+                if v != Profile::KERNEL_LATEST && !crate::kernel::list_kernels().iter().any(|k| k.version_label == v) {
+                    bail!("Kernel '{v}' is not installed. See: bon-login kernel list");
+                }
+                profile.kernel = v.to_string();
+                idx += 2;
+            }
+            "--country-lock" => {
+                profile.set_country_lock(next_val()?).map_err(|e| anyhow!(e))?;
+                idx += 2;
+            }
+            "--restore-tabs" => {
+                profile.restore_tabs = parse_bool_flag(next_val()?)?;
+                idx += 2;
+            }
             "--gpu" => {
                 let v = next_val()?.trim().to_ascii_lowercase();
                 profile.gpu_spoofing = if v == "native" || v == "passthrough" {
@@ -281,7 +297,7 @@ pub fn parse_profile_cli_flags(
             other => bail!("Unknown profile flag '{other}'"),
         }
     }
-    if profile.os_platform != PlatformType::MacOS
+    if profile.os_platform != PlatformType::HOST
         && profile.gpu_spoofing == GpuSpoofMode::NativePassthrough
     {
         profile.gpu_spoofing = GpuSpoofMode::SeedGenerated;
@@ -312,6 +328,9 @@ fn profile_summary_json_in(root_dir: &Path, p: &Profile) -> serde_json::Value {
         "cores": p.hardware_concurrency,
         "gpu": p.gpu_spoofing.as_str(),
         "ip_policy": p.ip_policy.as_cli_str(),
+        "kernel": p.kernel,
+        "country_lock": p.home_country,
+        "restore_tabs": p.restore_tabs,
         "trust_stage": p.trust_stage.as_cli_str(),
         "seeded_at": p.seeded_at,
         "window_size": p.window_size,
@@ -331,6 +350,7 @@ fn profile_summary_json_in(root_dir: &Path, p: &Profile) -> serde_json::Value {
         "running": live.is_some(),
         "pid": live.as_ref().map(|r| r.pid),
         "cdp_port": live.as_ref().map(|r| r.cdp_port),
+        "docked": live.as_ref().is_some_and(|r| r.docked),
         "ws_url": live.as_ref().map(|r| r.ws_url.clone()),
         "download_dir": root_dir.join("downloads").join(format!("bon_{sid}")),
         "cli": format!("agent-browser --session {session} snapshot -i -c"),
@@ -375,7 +395,7 @@ pub fn ensure_profile_launched_via_supervisor(
     let _ = std::fs::remove_file(&err_file);
 
     let exe = std::env::current_exe().context("Failed to resolve current executable path")?;
-    let mut child = Command::new(exe)
+    let mut child = crate::platform::command(exe)
         .env("BONLOGIN_DATA_DIR", db.root_dir())
         .args(["--hold-profile", &profile.id])
         .stdin(Stdio::null())
@@ -585,13 +605,13 @@ pub fn tile_window_targets(
             crate::launcher::compute_tile_grid_dims(mon_w, mon_h, applied_w, applied_h, total);
         let per_layer = (cols * rows).max(1);
         if total > per_layer {
-            for ((port, _), (l, t, w, h)) in pairs[per_layer..].iter().rev() {
-                crate::launcher::macos_post_winbounds_notification(*port, *l, *t, *w, *h, true);
+            for ((_, ws_url), (l, t, w, h)) in pairs[per_layer..].iter().rev() {
+                crate::launcher::macos_post_winbounds_notification(ws_url, *l, *t, *w, *h, true);
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        for ((port, _), (l, t, w, h)) in pairs.iter().take(per_layer) {
-            crate::launcher::macos_post_winbounds_notification(*port, *l, *t, *w, *h, true);
+        for ((_, ws_url), (l, t, w, h)) in pairs.iter().take(per_layer) {
+            crate::launcher::macos_post_winbounds_notification(ws_url, *l, *t, *w, *h, true);
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
@@ -625,11 +645,12 @@ fn print_cli_help() {
          BROWSER & AGENT CONTROL:\n  \
            bon-login                                                     Open GPUI Desktop App\n  \
            bon-login list [--group <g>] [--search <q>]                   List profiles & live CDP/Agent status (JSON)\n  \
-           bon-login launch <id|name|--group <g>|--all> [--pin-tab <t>] [--url <u>] Launch profile(s) & connect agent-browser\n  \
+           bon-login launch <id|name|--group <g>|--all> [--pin-tab <t>] [--url <u>] [--docked] Launch profile(s) & connect agent-browser\n  \
            bon-login stop <id|name|--group <g>|--all>                    Stop running profile(s) & flush cookies\n  \
            bon-login sync <id|name>                                      Sync OAuth popups & extension windows into tabs\n  \
            bon-login arrange [--size <W,H>] [--display <1..N>]           Tile all running browser windows into a screen grid\n  \
-           bon-login focus <id|name>                                     Bring running browser window to the front on macOS\n  \
+           bon-login focus <id|name>                                     Show a running browser window in front (also un-docks it)\n  \
+           bon-login dock <id|name|--group <g>|--all>                    Hide the real window(s); watch them in the app's Live view\n  \
            bon-login type <id|name> <text...>                            Human-type text into focused input via CDP (bypass paste block)\n  \
            bon-login totp <id|name> [--type]                             Generate 6-digit 2FA code (and optionally type into browser)\n  \
            bon-login screenshot <id|name> [--out <file>]                 Capture PNG screenshot of running profile via CDP\n  \
@@ -662,6 +683,8 @@ fn print_cli_help() {
            bon-login profile show <id|name>\n  \
            bon-login profile create <name> [--os macos|windows|linux] [--brand chrome|edge]\n                            [--group <g>] [--tags <t1,t2>] [--totp <secret>] [--proxy <saved_proxy|none>]\n                            [--proxy-tag <tag>] [--seed <u32|random>] [--cores <n>] [--gpu native|seed]\n                            [--canvas on|off] [--audio on|off] [--font on|off] [--rects on|off]\n                            [--window-size <W,H>] [--timezone <tz|auto>] [--locale <loc|auto>]\n                            [--ip-policy any|no-hosting|residential]\n                            [--startup-url <url>] [--notes <txt>] [--bookmarks <Name|URL,...>] [--cookies <file_or_json>]\n  \
            bon-login profile update <id|name|--group <g>|--all> [same flags as create]\n  \
+             pins: [--kernel <name|latest>] [--country-lock <CC|auto|off>] [--restore-tabs on|off]\n  \
+           bon-login profile template list | save <template> <id|name> | delete <template>   (create/batch-create --template <t>)\n  \
            bon-login profile bookmarks <id|name> [list|add <Name|URL>|clear]\n  \
            bon-login profile reseed <id|name|--group <g>|--all>\n  \
            bon-login profile clone <id|name> [--count <n>] [--name <prefix>]\n  \
@@ -686,7 +709,7 @@ fn print_cli_help() {
            bon-login proxy list [--tag <t>]\n  \
            bon-login proxy free [--protocol socks5|http] [--country <CC>] [--search <q>] [--limit <n>] [--verify] [--save] [--tag <t>]\n  \
            bon-login proxy add <raw_proxy_or_file> [--protocol http|socks5] [--tag <t>] [--name <n>] [--expire <days_or_date>]\n  \
-           bon-login proxy update <id|name|--tag <t>|--all> [--name <n>] [--tag <t>] [--expire <days_or_date|none>] [--rotate-url <url|none>]\n  \
+           bon-login proxy update <id|name|--tag <t>|--all> [--name <n>] [--proxy <host:port:user:pass|socks5://...>] [--tag <t>] [--expire <days_or_date|none>] [--rotate-url <url|none>]\n  \
            bon-login proxy check <id|name|--tag <t>|--all>\n  \
            bon-login proxy rotate <id|name|--tag <t>|--all>\n  \
            bon-login proxy extend <id|name|--tag <t>|--all> <days|0|clear>\n  \
@@ -700,10 +723,18 @@ fn print_cli_help() {
            bon-login ext list\n  \
            bon-login ext enable <id|name|--all> | disable <id|name|--all>\n  \
            bon-login ext add <file_or_folder_or_store_url_or_id>\n  \
+           bon-login ext update [<id|name>|--all]                         Update Web Store extensions (signature checked)\n  \
            bon-login ext remove <id|name>\n  \
            bon-login ext open <ext_id|name> [--profile <profile_id|name>]\n\n\
          KERNEL (`bon-login kernel ...`):\n  \
-           bon-login kernel status | check | install [--force]"
+           bon-login kernel status | list | install [--version <v>] [--force]\n  \
+           bon-login kernel add <browser_binary_or_.app> [--name <n>] [--engine adryfish|cloak]  Use a kernel you installed\n\n\
+         SCHEDULES (run while the app, `serve` or `schedule run` is open):\n  \
+           bon-login schedule list | remove <id> | enable <id> | disable <id> | run\n  \
+           bon-login schedule add <flow> <id|name|group:<g>|all> <--every 30m|6h|1d | --daily HH:MM>\n\n\
+         AI AGENTS (Model Context Protocol over stdio):\n  \
+           bon-login mcp                                                 MCP server for Claude, Cursor, Codex...\n  \
+           bon-login mcp config                                          Print the client configuration"
     );
 }
 
@@ -711,12 +742,15 @@ pub fn build_tokio_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_start(|| {
+            #[cfg(target_os = "macos")]
+            {
             unsafe extern "C" {
                 fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
             }
             // QOS_CLASS_USER_INITIATED (0x19) schedules interactive workers on Apple Silicon P-cores
             unsafe {
                 let _ = pthread_set_qos_class_self_np(0x19, 0);
+            }
             }
         })
         .build()
@@ -811,6 +845,23 @@ pub fn try_run_cli() -> Option<Result<()>> {
                 );
                 Ok(())
             }
+            "dock" => {
+                let db = crate::db::Database::open_default()?;
+                let (targets, _) = select_profiles_by_target(&db.list_profiles()?, &args[1..])
+                    .map_err(|_| anyhow!("Usage: bon-login dock <short_id|name|--group <g>|--all>"))?;
+                let mut docked = Vec::new();
+                for p in &targets {
+                    if let Some(rt) = db.probe_live_runtime(&p.id) {
+                        dock_browser_in(db.root_dir(), &p.id, &rt)?;
+                        docked.push(p.short_id());
+                    }
+                }
+                if docked.is_empty() {
+                    bail!("No matching profile is running");
+                }
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "docked": docked}))?);
+                Ok(())
+            }
             "arrange" | "tile" => run_arrange_cli(&args[1..]),
             "type" | "human-type" => run_type_cli(&args[1..]),
             "totp" | "2fa" => run_totp_cli(&args[1..]),
@@ -828,6 +879,15 @@ pub fn try_run_cli() -> Option<Result<()>> {
             "tag" | "tags" => run_tag_subcommand(&args[1..]),
             "ext" | "extension" | "extensions" => run_ext_subcommand(&args[1..]),
             "kernel" => run_kernel_subcommand(&args[1..]),
+            "schedule" | "schedules" => run_schedule_subcommand(&args[1..]),
+            "mcp" => match args.get(1).map(String::as_str) {
+                None | Some("serve") => crate::mcp::serve_stdio(),
+                Some("config") => {
+                    println!("{}", crate::mcp::client_config_json());
+                    Ok(())
+                }
+                Some(other) => bail!("Unknown mcp subcommand '{other}' (expected config or nothing)"),
+            },
             "--help" | "-h" | "help" => {
                 print_cli_help();
                 Ok(())
@@ -870,8 +930,9 @@ fn run_launch_cli(args: &[String]) -> Result<()> {
     let db = crate::db::Database::open_default()?;
     let profiles = db.list_profiles()?;
     let (targets, consumed) = select_profiles_by_target(&profiles, args).map_err(|_| {
-        anyhow!("Usage: bon-login launch <short_id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>]")
+        anyhow!("Usage: bon-login launch <short_id|name|--group <g>|--all> [--pin-tab <tag>] [--url <url>] [--docked]")
     })?;
+    let docked = args.iter().any(|a| a == "--docked");
     let mut pin_tab: Option<String> = None;
     let mut open_url: Option<String> = None;
     let mut idx = consumed;
@@ -892,6 +953,9 @@ fn run_launch_cli(args: &[String]) -> Result<()> {
     for profile in targets {
         let short_id = profile.short_id();
         let info = ensure_profile_launched_via_supervisor(&db, &profile)?;
+        if docked {
+            dock_browser_in(db.root_dir(), &profile.id, &info)?;
+        }
         let session = attach_launched_session_in(
             db.root_dir(),
             &short_id,
@@ -949,7 +1013,7 @@ fn run_stop_cli(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn select_profiles_by_target(
+pub fn select_profiles_by_target(
     profiles: &[Profile],
     args: &[String],
 ) -> Result<(Vec<Profile>, usize)> {
@@ -980,6 +1044,80 @@ fn select_profiles_by_target(
     Ok((out, 1))
 }
 
+/// Splits `--template <name>` off the flags: it has to be applied before the others override it.
+fn take_template_flag(db: &crate::db::Database, flags: &[String]) -> Result<(Option<Profile>, Vec<String>)> {
+    let Some(i) = flags.iter().position(|f| f == "--template") else {
+        return Ok((None, flags.to_vec()));
+    };
+    let name = flags.get(i + 1).ok_or_else(|| anyhow!("Missing value for --template"))?;
+    let rest = [&flags[..i], &flags[i + 2..]].concat();
+    Ok((Some(db.load_template(name)?), rest))
+}
+
+fn new_profile_from(template: Option<&Profile>, name: String) -> Profile {
+    match template {
+        Some(t) => Profile::from_template(t, name),
+        None => Profile::new_default(name, PlatformType::HOST),
+    }
+}
+
+fn run_template_cli(db: &crate::db::Database, args: &[String]) -> Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let name = || args.get(1).ok_or_else(|| anyhow!("Usage: bon-login profile template {sub} <template> ..."));
+    let out = match sub {
+        "list" | "ls" => serde_json::json!(db.list_templates()),
+        "save" => {
+            let target = args.get(2).ok_or_else(|| anyhow!("Usage: bon-login profile template save <template> <id|name>"))?;
+            let profiles = db.list_profiles()?;
+            let saved = db.save_template(name()?, find_profile_by_query(&profiles, target)?)?;
+            serde_json::json!({"ok": true, "template": saved})
+        }
+        "delete" | "rm" => {
+            db.delete_template(name()?)?;
+            serde_json::json!({"ok": true, "deleted": name()?})
+        }
+        other => bail!("Unknown template subcommand '{other}' (expected list, save or delete)"),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn run_schedule_subcommand(args: &[String]) -> Result<()> {
+    use crate::schedule;
+    let db = crate::db::Database::open_default()?;
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let id = || -> Result<i64> {
+        args.get(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| anyhow!("Usage: bon-login schedule {sub} <schedule_id>"))
+    };
+    let out = match sub {
+        "list" | "ls" => serde_json::json!(schedule::list(&db)?),
+        "add" => {
+            const USAGE: &str = "Usage: bon-login schedule add <flow> <id|name|group:<g>|all> <--every 30m|6h|1d | --daily HH:MM>";
+            let [_, flow, target, kind, when] = args else { bail!(USAGE) };
+            let spec = match kind.as_str() {
+                "--every" => format!("every {when}"),
+                "--daily" => format!("daily {when}"),
+                _ => bail!(USAGE),
+            };
+            serde_json::json!({"ok": true, "id": schedule::add(&db, flow, target, &spec)?})
+        }
+        "remove" | "delete" | "rm" => {
+            schedule::remove(&db, id()?)?;
+            serde_json::json!({"ok": true, "deleted": id()?})
+        }
+        "enable" | "disable" => {
+            schedule::set_enabled(&db, id()?, sub == "enable")?;
+            serde_json::json!({"ok": true, "id": id()?, "enabled": sub == "enable"})
+        }
+        "run" => schedule::run_loop(db.root_dir()),
+        other => bail!("Unknown schedule subcommand '{other}' (expected list, add, remove, enable, disable or run)"),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
 fn run_profile_subcommand(args: &[String]) -> Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { &[] } else { &args[1..] };
@@ -987,6 +1125,7 @@ fn run_profile_subcommand(args: &[String]) -> Result<()> {
 
     match sub {
         "list" | "ls" => run_profile_list_cli(rest),
+        "template" | "templates" => run_template_cli(&db, rest),
         "show" | "info" | "get" => {
             let target = rest
                 .first()
@@ -1041,8 +1180,9 @@ fn run_profile_subcommand(args: &[String]) -> Result<()> {
                 (format!("Profile-{:02}", existing + 1), rest)
             };
             let saved_proxies = db.list_proxies()?;
-            let mut prof = Profile::new_default(name, PlatformType::MacOS);
-            let parsed = parse_profile_cli_flags(&mut prof, &saved_proxies, flag_slice)?;
+            let (template, flags) = take_template_flag(&db, flag_slice)?;
+            let mut prof = new_profile_from(template.as_ref(), name);
+            let parsed = parse_profile_cli_flags(&mut prof, &saved_proxies, &flags)?;
             db.save_profile_bundle(
                 &prof,
                 parsed.cookies_raw.as_deref(),
@@ -1173,9 +1313,10 @@ fn run_profile_subcommand(args: &[String]) -> Result<()> {
             } else {
                 Vec::new()
             };
+            let (template, forwarded_flags) = take_template_flag(&db, &forwarded_flags)?;
             let mut created = Vec::new();
             for i in 1..=count {
-                let mut p = Profile::new_default(format!("{prefix}-{i:02}"), PlatformType::MacOS);
+                let mut p = new_profile_from(template.as_ref(), format!("{prefix}-{i:02}"));
                 let parsed = parse_profile_cli_flags(&mut p, &saved_proxies, &forwarded_flags)?;
                 if !proxy_pool.is_empty() {
                     let sp = proxy_pool[(i - 1) % proxy_pool.len()];
@@ -1928,17 +2069,32 @@ fn run_proxy_subcommand(args: &[String]) -> Result<()> {
             let (mut targets, consumed) = select_proxies_by_target(&proxies, rest)?;
             let flags = &rest[consumed..];
             if flags.is_empty() {
-                bail!("Usage: bon-login proxy update <id|name|--tag <t>|--all> [--name <n>] [--tag <t>] [--expire <days_or_date|none>] [--rotate-url <url|none>]");
+                bail!("Usage: bon-login proxy update <id|name|--tag <t>|--all> [--name <n>] [--proxy <host:port:user:pass|socks5://...>] [--tag <t>] [--expire <days_or_date|none>] [--rotate-url <url|none>]");
             }
             let mut idx = 0;
             let mut new_name: Option<String> = None;
             let mut new_tag: Option<String> = None;
             let mut new_expire: Option<Option<i64>> = None;
             let mut new_rotate_url: Option<Option<String>> = None;
+            let mut new_conn: Option<ProxyConfig> = None;
             while idx < flags.len() {
                 match flags[idx].as_str() {
                     "--name" => {
                         new_name = flags.get(idx + 1).map(|s| s.trim().to_string());
+                        idx += 2;
+                    }
+                    "--proxy" | "--conn" => {
+                        let v = flags
+                            .get(idx + 1)
+                            .ok_or_else(|| anyhow!("Missing value for --proxy"))?;
+                        if targets.len() != 1 {
+                            bail!("--proxy needs exactly one target proxy");
+                        }
+                        // Same default as the UI: no scheme keeps the proxy's current protocol.
+                        new_conn = Some(
+                            ProxyConfig::parse_with_default_protocol(v, targets[0].config.protocol)?
+                                .ok_or_else(|| anyhow!("--proxy must not be empty"))?,
+                        );
                         idx += 2;
                     }
                     "--tag" | "--group" => {
@@ -1993,6 +2149,16 @@ fn run_proxy_subcommand(args: &[String]) -> Result<()> {
                     }
                     if let Some(rot) = &new_rotate_url {
                         sp.config.change_ip_url = rot.clone();
+                    }
+                    if let Some(c) = &new_conn {
+                        db.repoint_profiles_proxy(&sp.config, c)?;
+                        sp.config.protocol = c.protocol;
+                        sp.config.host = c.host.clone();
+                        sp.config.port = c.port;
+                        sp.config.username = c.username.clone();
+                        sp.config.password = c.password.clone();
+                        sp.resolved_geo = None;
+                        sp.last_error = None;
                     }
                     db.upsert_proxy(&sp)?;
                     updated.push(saved_proxy_summary_json(&sp));
@@ -2328,10 +2494,31 @@ fn run_ext_subcommand(args: &[String]) -> Result<()> {
                         "runtime_id": rt.as_ref().map(|(id, _)| id),
                         "entry_url": rt.as_ref().map(|(_, url)| url),
                         "source_url": e.source_url,
+                        "version": crate::extensions::extension_version_in(db.root_dir(), e),
                     })
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&items)?);
+            Ok(())
+        }
+        "update" | "upgrade" => {
+            let mut exts = db.list_extensions()?;
+            if let Some(q) = rest.first().filter(|q| *q != "--all" && *q != "all") {
+                exts = vec![find_extension_by_query(&exts, q)?.clone()];
+            }
+            let done = cli_tokio_handle().block_on(crate::extensions::update_store_extensions_in(db.root_dir(), exts))?;
+            let failed = done.iter().any(|(_, _, r)| r.is_err());
+            let items: Vec<_> = done
+                .iter()
+                .map(|(name, old, res)| match res {
+                    Ok(new) => serde_json::json!({"ok": true, "name": name, "from": old, "to": new, "updated": old != new}),
+                    Err(e) => serde_json::json!({"ok": false, "name": name, "from": old, "error": e}),
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&items)?);
+            if failed {
+                std::process::exit(1);
+            }
             Ok(())
         }
         "enable" | "disable" => {
@@ -2493,7 +2680,7 @@ fn run_kernel_subcommand(args: &[String]) -> Result<()> {
             let k = locate_chromium_kernel();
             let version_out = k.as_ref().and_then(|info| {
                 unquarantine_macos_app(&info.path);
-                Command::new(&info.path)
+                crate::platform::command(&info.path)
                     .arg("--version")
                     .output()
                     .ok()
@@ -2512,8 +2699,40 @@ fn run_kernel_subcommand(args: &[String]) -> Result<()> {
             );
             Ok(())
         }
+        "list" | "ls" => {
+            let items: Vec<_> = crate::kernel::list_kernels()
+                .iter()
+                .enumerate()
+                .map(|(i, k)| serde_json::json!({"name": k.version_label, "engine": k.engine, "path": k.path, "default": i == 0}))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "installed": items,
+                    "installable": crate::kernel::installable_versions(),
+                }))?
+            );
+            Ok(())
+        }
+        "add" => {
+            let path = args.get(1).ok_or_else(|| anyhow!("Usage: bon-login kernel add <browser_binary_or_.app> [--name <n>] [--engine adryfish|cloak]"))?;
+            let opt = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str());
+            let engine = match opt("--engine") {
+                None => None,
+                Some("adryfish") => Some(crate::kernel::KernelEngine::Adryfish),
+                Some("cloak") => Some(crate::kernel::KernelEngine::Cloak),
+                Some(other) => bail!("--engine must be adryfish or cloak, got '{other}'"),
+            };
+            let k = crate::kernel::add_custom_kernel(Path::new(path), opt("--name"), engine)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"ok": true, "name": k.version_label, "engine": k.engine, "path": k.path}))?
+            );
+            Ok(())
+        }
         "install" | "download" | "update" => {
-            let k = install_adryfish_kernel_blocking_opts(force)?;
+            let version = args.windows(2).find(|w| w[0] == "--version").map(|w| w[1].as_str());
+            let k = install_adryfish_kernel_blocking_opts(force, version)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2524,7 +2743,7 @@ fn run_kernel_subcommand(args: &[String]) -> Result<()> {
             );
             Ok(())
         }
-        other => bail!("Unknown kernel subcommand '{other}' (expected status, check, or install [--force])"),
+        other => bail!("Unknown kernel subcommand '{other}' (expected status, list, add or install [--version <v>] [--force])"),
     }
 }
 
@@ -2541,7 +2760,7 @@ fn run_arrange_cli(args: &[String]) -> Result<()> {
     });
     let display_num = cli_display.unwrap_or(prefs.display_idx + 1).max(1);
     let disp_idx = display_num - 1;
-    let mon_rect = macos_display_rect(disp_idx);
+    let mon_rect = display_rect(disp_idx);
     let (_, _, mon_w, mon_h) = mon_rect;
     let profiles = db.list_profiles()?;
     let root = db.root_dir();
@@ -2866,7 +3085,7 @@ fn run_synchronizer_cli(args: &[String]) -> Result<()> {
         for (_, rt) in &follower_pairs {
             tile_targets.push((rt.cdp_port, rt.ws_url.clone()));
         }
-        let mon_rect = macos_display_rect(0);
+        let mon_rect = display_rect(0);
         let (_, _, mw, mh) = mon_rect;
         let (aw, ah) = crate::launcher::auto_fit_window_size(mw, mh, tile_targets.len());
         let _ = tile_window_targets(&tile_targets, mon_rect, aw, ah);
@@ -3127,7 +3346,7 @@ impl ControlEngine {
                     .into_iter()
                     .flatten()
                     .collect();
-                    let mon_rect = macos_display_rect(0);
+                    let mon_rect = display_rect(0);
                     let (arranged, total, _, _) =
                         tile_window_targets(&targets, mon_rect, w, h);
                     (
@@ -3414,6 +3633,25 @@ impl ControlEngine {
                             serde_json::json!({"ok": true, "short_id": profile.short_id(), "stopped": stopped})
                                 .to_string(),
                         )
+                    }
+                    "dock" | "focus" => {
+                        let Some(rt) = self.supervisor.live_info(&profile.id) else {
+                            return (409, serde_json::json!({"ok": false, "error": "Profile is not running"}).to_string());
+                        };
+                        let root = self.supervisor.root_dir().to_path_buf();
+                        let (pid, sid, dock) = (profile.id.clone(), profile.short_id(), action == "dock");
+                        Self::run_blocking_json(
+                            500,
+                            move || {
+                                if dock {
+                                    dock_browser_in(&root, &pid, &rt)
+                                } else {
+                                    cdp_focus_window_in(&root, &pid, rt.pid, rt.cdp_port, &rt.ws_url)
+                                }
+                            },
+                            move |()| serde_json::json!({"ok": true, "short_id": sid, "docked": dock}),
+                        )
+                        .await
                     }
                     "clean-cache" => {
                         let sup = self.supervisor.clone();
@@ -3765,6 +4003,8 @@ pub const CONTROL_HTTP_ENDPOINTS: &[&str] = &[
     "GET /proxies/free",
     "POST /profiles/:id/launch",
     "POST /profiles/:id/stop",
+    "POST /profiles/:id/dock",
+    "POST /profiles/:id/focus",
     "POST /profiles/:id/rotate-proxy",
     "POST /profiles/:id/clean-cache",
     "POST /profiles/:id/type",
@@ -3796,6 +4036,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
             "endpoints": CONTROL_HTTP_ENDPOINTS
         })
     );
+    crate::schedule::spawn_runner(crate::db::default_workspace_root());
     serve_control_http_on_listener(listener).await
 }
 
@@ -4476,12 +4717,16 @@ mod tests {
             }
         });
 
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        #[cfg(unix)]
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        #[cfg(windows)]
+        let child = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).spawn().unwrap();
         let info = RuntimeInfo {
             pid: child.id(),
             cdp_port,
             ws_url: format!("ws://127.0.0.1:{cdp_port}/devtools/browser/live"),
             local_proxy_port: None,
+            docked: false,
         };
         let pdir = db_arc.lock().unwrap().profile_user_data_dir(&p.id).unwrap();
         std::fs::write(

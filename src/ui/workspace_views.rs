@@ -79,6 +79,17 @@ pub fn render_extensions_view(
                             app.popup_modal = Some(ActivePopupModal::InputUrlExtension);
                             cx.notify();
                         })),
+                )
+                .child(
+                    Button::new("ext-btn-update")
+                        .with_variant(BonTheme::row_action(cx))
+                        .small()
+                        .label(if app.updating_extensions {
+                            "Updating...".to_string()
+                        } else {
+                            format!("{}  Update Extensions", SfSymbol::ARROW_CLOCKWISE)
+                        })
+                        .on_click(cx.listener(|app, _, _, cx| app.update_extensions_ui(cx))),
                 ),
         )
         // 4-Column Extension Card Grid
@@ -569,7 +580,7 @@ pub fn render_proxies_view(
                     Button::new("pmgr-batch-rotate")
                         .with_variant(BonTheme::outline_blue(cx))
                         .small()
-                        .label("\u{1002af} Rotate IP")
+                        .label(crate::ui::theme::sf_label("\u{1002af} Rotate IP"))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.rotate_checked_saved_proxies(cx);
                         })),
@@ -1117,7 +1128,7 @@ pub fn render_proxies_view(
                                                         if has_rot_url {
                                                             m = m.item(
                                                                 PopupMenuItem::new(
-                                                                    "\u{1002af}   Rotate Proxy IP",
+                                                                    crate::ui::theme::sf_label("\u{1002af}   Rotate Proxy IP"),
                                                                 )
                                                                 .on_click(move |_, _, cx| {
                                                                     let rid = rot_id.clone();

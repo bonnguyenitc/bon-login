@@ -1,7 +1,7 @@
 use super::*;
 
 impl Render for BonLoginApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.banner_message != self.banner_timer_for {
             self.banner_timer_for = self.banner_message.clone();
             if let Some(msg) = self.banner_message.clone()
@@ -29,7 +29,7 @@ impl Render for BonLoginApp {
         let group_count = self.cached_group_counts.len();
         let selected_group = self.selected_group.clone();
         let (kernel_dot, kernel_label) = match &self.kernel_info {
-            Some(_) => (BonTheme::success(), "Chromium 148 Online".to_string()),
+            Some(k) => (BonTheme::success(), k.version_label.replacen("chromium-", "Chromium ", 1)),
             None => (BonTheme::warning(), "Engine Missing".to_string()),
         };
 
@@ -51,13 +51,21 @@ impl Render for BonLoginApp {
                 }
             }
             WorkspaceView::Extensions => "Extensions",
+            WorkspaceView::Live => "Live",
         };
         let app_entity = cx.entity().clone();
+        let live_view = if active_view == WorkspaceView::Live {
+            Some(self.render_live_view(window, cx))
+        } else {
+            // Leaving the view ends every stream.
+            self.live_tiles.clear();
+            None
+        };
 
         div()
             .relative()
             .size_full()
-            .font_family("SF Pro")
+            .font_family(BonTheme::font_ui())
             .bg(BonTheme::bg_canvas())
             .text_color(BonTheme::text_primary())
             .child(
@@ -139,7 +147,7 @@ impl Render for BonLoginApp {
                                                 div()
                                                     .text_color(BonTheme::text_secondary())
                                                     .text_size(px(10.5))
-                                                    .child("Chromium 148 Stealth"),
+                                                    .child("Stealth Chromium"),
                                             ),
                                     ),
                             )
@@ -178,7 +186,7 @@ impl Render for BonLoginApp {
                                             } else {
                                                 BonTheme::text_muted()
                                             })
-                                            .child("⌘N"),
+                                            .child(if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" }),
                                     )
                                     .with_spring(
                                         "sidebar-create-prof-spring",
@@ -206,19 +214,25 @@ impl Render for BonLoginApp {
                                     .w_full()
                                     .gap_0p5()
                                     .child(sidebar_nav_item(
-                                        "\u{100688}   Profiles",
+                                        crate::ui::theme::sf_label("\u{100688}   Profiles"),
                                         is_profiles_nav_active,
                                         WorkspaceView::Profiles,
                                         cx,
                                     ))
                                     .child(sidebar_nav_item(
-                                        "\u{100906}   Proxies",
+                                        crate::ui::theme::sf_label("\u{100add}   Live"),
+                                        active_view == WorkspaceView::Live,
+                                        WorkspaceView::Live,
+                                        cx,
+                                    ))
+                                    .child(sidebar_nav_item(
+                                        crate::ui::theme::sf_label("\u{100906}   Proxies"),
                                         active_view == WorkspaceView::Proxies,
                                         WorkspaceView::Proxies,
                                         cx,
                                     ))
                                     .child(sidebar_nav_item(
-                                        "\u{10096e}   Extensions",
+                                        crate::ui::theme::sf_label("\u{10096e}   Extensions"),
                                         active_view == WorkspaceView::Extensions,
                                         WorkspaceView::Extensions,
                                         cx,
@@ -260,10 +274,12 @@ impl Render for BonLoginApp {
                                     .items_center()
                                     .child(
                                         h_flex()
+                                            .min_w_0()
                                             .gap_2()
                                             .items_center()
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .w(px(7.))
                                                     .h(px(7.))
                                                     .rounded_full()
@@ -271,6 +287,8 @@ impl Render for BonLoginApp {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_xs()
                                                     .text_color(BonTheme::text_secondary())
                                                     .child(if installing {
@@ -390,8 +408,8 @@ impl Render for BonLoginApp {
                                     .child({
                                         let api_port = self.http_api_port;
                                         let lbl = match api_port {
-                                            Some(p) => format!("\u{100a7c}  API :{p}"),
-                                            None => "\u{100a7c}  Local API".to_string(),
+                                            Some(p) => crate::ui::theme::sf_label(&format!("\u{100a7c}  API :{p}")).to_string(),
+                                            None => crate::ui::theme::sf_label("\u{100a7c}  Local API").to_string(),
                                         };
                                         Button::new("top-toggle-http-api")
                                             .with_variant(BonTheme::toggle_pill(
@@ -404,6 +422,22 @@ impl Render for BonLoginApp {
                                                 app.toggle_http_api_server(cx);
                                             }))
                                     })
+                                    .child(
+                                        Button::new("top-copy-mcp")
+                                            .with_variant(BonTheme::row_action(cx))
+                                            .small()
+                                            .label(format!("{}  Copy MCP", SfSymbol::DOC_ON_DOC))
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    crate::mcp::client_config_json(),
+                                                ));
+                                                app.banner_message = Some(
+                                                    "Copied MCP config. Paste it into Claude, Cursor or another AI client"
+                                                        .to_string(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
                                     .child({
                                         let flow_cnt = self.saved_flows.len();
                                         Button::new("top-open-flows")
@@ -552,7 +586,7 @@ impl Render for BonLoginApp {
                                                 Button::new("top-clean-cache-btn")
                                                     .with_variant(BonTheme::row_action(cx))
                                                     .small()
-                                                    .label("\u{1002af}  Clean Cache")
+                                                    .label(crate::ui::theme::sf_label("\u{1002af}  Clean Cache"))
                                                     .on_click(cx.listener(|app, _, _, cx| {
                                                         app.request_clean_checked_cache(cx);
                                                     })),
@@ -576,7 +610,7 @@ impl Render for BonLoginApp {
                                                             menu.min_w(px(195.))
                                                                 .item(
                                                                     PopupMenuItem::new(
-                                                                        "\u{10023b}   Import Backup (.zip)…",
+                                                                        crate::ui::theme::sf_label("\u{10023b}   Import Backup (.zip)…"),
                                                                     )
                                                                     .on_click(
                                                                         move |_, window, cx| {
@@ -588,7 +622,7 @@ impl Render for BonLoginApp {
                                                                 )
                                                                 .item(
                                                                     PopupMenuItem::new(
-                                                                        "\u{10023b}   Import CSV…",
+                                                                        crate::ui::theme::sf_label("\u{10023b}   Import CSV…"),
                                                                     )
                                                                     .on_click(
                                                                         move |_, window, cx| {
@@ -600,7 +634,7 @@ impl Render for BonLoginApp {
                                                                 )
                                                                 .item(
                                                                     PopupMenuItem::new(
-                                                                        "\u{10023b}   Import JSON…",
+                                                                        crate::ui::theme::sf_label("\u{10023b}   Import JSON…"),
                                                                     )
                                                                     .on_click(
                                                                         move |_, window, cx| {
@@ -613,7 +647,7 @@ impl Render for BonLoginApp {
                                                                 .separator()
                                                                 .item(
                                                                     PopupMenuItem::new(
-                                                                        "\u{10023d}   Export CSV",
+                                                                        crate::ui::theme::sf_label("\u{10023d}   Export CSV"),
                                                                     )
                                                                     .on_click(
                                                                         move |_, _, cx| {
@@ -625,7 +659,7 @@ impl Render for BonLoginApp {
                                                                 )
                                                                 .item(
                                                                     PopupMenuItem::new(
-                                                                        "\u{10023d}   Export All JSON",
+                                                                        crate::ui::theme::sf_label("\u{10023d}   Export All JSON"),
                                                                     )
                                                                     .on_click(
                                                                         move |_, _, cx| {
@@ -836,7 +870,7 @@ impl Render for BonLoginApp {
                                                                         )
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{1002af}   Rotate IP",
+                                                                                crate::ui::theme::sf_label("\u{1002af}   Rotate IP"),
                                                                             )
                                                                             .on_click(
                                                                                 move |_, _, cx| {
@@ -966,7 +1000,7 @@ impl Render for BonLoginApp {
                                                                         )
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{1002e6}   Cookie Robot (Warm-up)…",
+                                                                                crate::ui::theme::sf_label("\u{1002e6}   Cookie Robot (Warm-up)…"),
                                                                             )
                                                                             .on_click(
                                                                                 move |_, window, cx| {
@@ -1014,7 +1048,7 @@ impl Render for BonLoginApp {
                                                                         )
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{100241}   Sync Clipboard to Running",
+                                                                                crate::ui::theme::sf_label("\u{100241}   Sync Clipboard to Running"),
                                                                             )
                                                                             .disabled(!has_running)
                                                                             .on_click(
@@ -1027,7 +1061,7 @@ impl Render for BonLoginApp {
                                                                         )
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{1003a0}   Broadcast 2FA to Running",
+                                                                                crate::ui::theme::sf_label("\u{1003a0}   Broadcast 2FA to Running"),
                                                                             )
                                                                             .disabled(!has_running)
                                                                             .on_click(
@@ -1067,7 +1101,7 @@ impl Render for BonLoginApp {
                                                                     menu.min_w(px(190.))
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{100241}   Copy IDs",
+                                                                                crate::ui::theme::sf_label("\u{100241}   Copy IDs"),
                                                                             )
                                                                             .on_click(
                                                                                 move |_, _, cx| {
@@ -1082,7 +1116,7 @@ impl Render for BonLoginApp {
                                                                         )
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{100241}   Copy Names",
+                                                                                crate::ui::theme::sf_label("\u{100241}   Copy Names"),
                                                                             )
                                                                             .on_click(
                                                                                 move |_, _, cx| {
@@ -1098,7 +1132,7 @@ impl Render for BonLoginApp {
                                                                         .separator()
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{10023d}   Export Backup (.zip)",
+                                                                                crate::ui::theme::sf_label("\u{10023d}   Export Backup (.zip)"),
                                                                             )
                                                                             .on_click(
                                                                                 move |_, _, cx| {
@@ -1113,7 +1147,7 @@ impl Render for BonLoginApp {
                                                                         )
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "\u{10023d}   Export JSON",
+                                                                                crate::ui::theme::sf_label("\u{10023d}   Export JSON"),
                                                                             )
                                                                             .on_click(
                                                                                 move |_, _, cx| {
@@ -1175,6 +1209,7 @@ impl Render for BonLoginApp {
                                     &self.saved_groups,
                                     &self.cached_proxy_group_counts,
                                     &self.saved_proxies,
+                                    &self.tag_choices(),
                                     cx,
                                 )
                                 .into_any_element()
@@ -1185,6 +1220,7 @@ impl Render for BonLoginApp {
                         WorkspaceView::Extensions => {
                             render_extensions_view(self, cx).into_any_element()
                         }
+                        WorkspaceView::Live => live_view.unwrap_or_else(|| div().into_any_element()),
                     }),
             )
             )
@@ -1308,6 +1344,9 @@ fn workspace_subtab_item(
             MouseButton::Left,
             cx.listener(move |app, _, _, cx| {
                 app.profile_sub_tab = target_tab;
+                if target_tab == ProfileSubTab::Local {
+                    app.selected_group = "All".to_string();
+                }
                 cx.notify();
             }),
         )
@@ -1361,11 +1400,12 @@ fn workspace_subtab_item(
 }
 
 fn sidebar_nav_item(
-    label: &'static str,
+    label: SharedString,
     active: bool,
     target_view: WorkspaceView,
     cx: &mut Context<BonLoginApp>,
 ) -> impl IntoElement {
+    let spring_id = SharedString::from(format!("nav-spring-{label}"));
     h_flex()
         .w_full()
         .px_2p5()
@@ -1393,7 +1433,7 @@ fn sidebar_nav_item(
                 .child(label),
         )
         .with_spring(
-            SharedString::from(format!("nav-spring-{label}")),
+            spring_id,
             SpringAnimation::new(BonTheme::snappy_spring()).to(active),
             move |this, phase| {
                 this.bg(phase.interpolate_clamped(

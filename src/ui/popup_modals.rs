@@ -25,6 +25,7 @@ pub struct EditProxyModalState {
     pub proxy_id: String,
     pub selected_tag: String,
     pub name_input: Entity<InputState>,
+    pub conn_input: Entity<InputState>,
     pub rotate_input: Entity<InputState>,
     pub expire_input: Entity<InputState>,
 }
@@ -61,6 +62,7 @@ pub struct AgentFlowsModalState {
     pub vars_input: Entity<InputState>,
     pub csv_input: Entity<InputState>,
     pub add_step_input: Entity<InputState>,
+    pub schedule_input: Entity<InputState>,
     pub concurrency: usize,
 }
 
@@ -1473,7 +1475,7 @@ pub fn render_popup_modal(
         }
 
         ActivePopupModal::ArrangeWindows => {
-            let disp_rects = crate::launcher::macos_active_display_rects();
+            let disp_rects = crate::launcher::display_rects();
             let disp_list: Vec<(usize, i32, i32)> = disp_rects
                 .into_iter()
                 .enumerate()
@@ -1719,11 +1721,11 @@ pub fn render_popup_modal(
                         .child(field_label("Status Tags (click to toggle or add custom tag)"))
                         .child(
                             h_flex().w_full().gap_1p5().flex_wrap().children(
-                                Profile::PRESET_TAGS.into_iter().map(|tag| {
+                                app.tag_choices().into_iter().map(|tag| {
                                     let active = cur_tags
                                         .iter()
-                                        .any(|t| t.eq_ignore_ascii_case(tag));
-                                    let tag_s = tag.to_string();
+                                        .any(|t| t.eq_ignore_ascii_case(&tag));
+                                    let tag_s = tag.clone();
                                     Button::new(SharedString::from(format!("qm-preset-{tag}")))
                                         .with_variant(BonTheme::toggle_pill(cx, active))
                                         .small()
@@ -2138,7 +2140,7 @@ pub fn render_popup_modal(
                                 .text_base()
                                 .font_bold()
                                 .text_color(BonTheme::text_primary())
-                                .child("\u{10023b}  Import Profile Backup (.zip)"),
+                                .child(crate::ui::theme::sf_label("\u{10023b}  Import Profile Backup (.zip)")),
                         )
                         .child(
                             Button::new("ibz-close")
@@ -2171,7 +2173,7 @@ pub fn render_popup_modal(
                             Button::new("ibz-browse")
                                 .with_variant(BonTheme::outline_blue(cx))
                                 .small()
-                                .label("\u{100216} Browse .zip")
+                                .label(crate::ui::theme::sf_label("\u{100216} Browse .zip"))
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.browse_and_import_backup_zip(window, cx);
                                 })),
@@ -2330,6 +2332,13 @@ pub fn render_popup_modal(
                         .gap_1()
                         .child(field_label("Proxy Name"))
                         .child(Input::new(&em.name_input)),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(field_label("Proxy (host:port:user:pass, socks5://user:pass@host:port)"))
+                        .child(Input::new(&em.conn_input)),
                 )
                 .child(
                     v_flex()
@@ -2623,6 +2632,88 @@ pub fn render_popup_modal(
                                         })),
                                 ),
                         ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .rounded_md()
+                        .bg(BonTheme::bg_panel())
+                        .border_1()
+                        .border_color(BonTheme::border())
+                        .child(field_label("Schedule the flow named above for this profile"))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&af.schedule_input)))
+                                .child(
+                                    Button::new("flw-add-schedule")
+                                        .with_variant(BonTheme::outline_blue(cx))
+                                        .small()
+                                        .label("+ Schedule")
+                                        .on_click(cx.listener(|app, _, _, cx| app.add_schedule_ui(cx))),
+                                ),
+                        )
+                        .child(v_flex().id("schedules-list").w_full().max_h(px(120.)).gap_1().overflow_y_scroll().children(
+                            app.schedules.iter().map(|s| {
+                                let (id, enabled) = (s.id, s.enabled);
+                                let target = app
+                                    .profiles
+                                    .iter()
+                                    .find(|p| p.id == s.target)
+                                    .map_or_else(|| s.target.clone(), |p| p.name.clone());
+                                let status = if s.last_status.is_empty() { "not run yet" } else { s.last_status.as_str() };
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(if s.last_status.starts_with("failed") {
+                                                BonTheme::danger()
+                                            } else {
+                                                BonTheme::text_secondary()
+                                            })
+                                            .child(format!("{} → {target} · {} · {status}", s.flow, s.spec)),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("sch-toggle-{id}")))
+                                            .with_variant(BonTheme::toggle_pill(cx, enabled))
+                                            .xsmall()
+                                            .label(if enabled { "On" } else { "Off" })
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                app.change_schedule(
+                                                    move |db| {
+                                                        crate::schedule::set_enabled(db, id, !enabled)?;
+                                                        Ok(format!("Schedule {}", if enabled { "paused" } else { "resumed" }))
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("sch-del-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(SfSymbol::TRASH)
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                app.change_schedule(
+                                                    move |db| {
+                                                        crate::schedule::remove(db, id)?;
+                                                        Ok("Schedule removed".to_string())
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                            }),
+                        )),
                 )
                 .child(
                     v_flex()

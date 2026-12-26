@@ -37,6 +37,10 @@ bon-login sync <short_id|name>
 # Tile all running browser windows into a clean screen grid
 bon-login arrange [--size 960,600]
 
+# Hide a running browser's real window (it keeps running, visible in the app's Live view), or show it again
+bon-login dock <short_id|name|--group <g>|--all>
+bon-login focus <short_id|name>
+
 # Human-type text character-by-character via CDP Input.dispatchKeyEvent (bypasses paste blockers)
 bon-login type <short_id|name> <text...>
 
@@ -142,8 +146,19 @@ bon-login ext open <ext_id|name> [--profile <profile_id|name>]
 
 bon-login kernel status
 bon-login kernel check
-bon-login kernel install [--force]
+bon-login kernel install [--version <v>] [--force]
+bon-login kernel list
+
+# Pins, templates, schedules, extension updates, MCP
+bon-login profile update <id> --kernel <name|latest> --country-lock <CC|auto|off> --restore-tabs <on|off>
+bon-login profile template list | save <template> <id> | delete <template>
+bon-login schedule add <flow> <id|name|group:<g>|all> --every 6h     # or --daily 09:00
+bon-login schedule list | remove <id> | enable <id> | disable <id> | run
+bon-login ext update [<id>|--all]     # stop all profiles first
+bon-login mcp config
 ```
+
+A launch error "Proxy exit moved from X to Y" protects the account. Report it to the user; never clear the country lock on your own.
 
 ## 6. `jev-ultrafast` Loop, Flow Self-Healing & Stealth Guardrails
 

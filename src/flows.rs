@@ -1098,14 +1098,51 @@ fn run_data_step(
     }
 }
 
+/// Single-quotes a value for PowerShell, which also ends a string at the typographic quotes U+2018..U+201B.
+#[cfg(any(windows, test))]
+fn powershell_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+#[cfg(windows)]
+use powershell_quote as shell_quote;
+
 /// Single-quotes a value for `sh`, so `{{var}}` from CSV/HTTP can never inject shell syntax.
+#[cfg(not(windows))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Runs `sh -c` in `<root>/files/`, killing the whole process group on timeout.
-fn run_cmd_step(root_dir: &Path, command: &str, args: &[String]) -> Result<String> {
+#[cfg(windows)]
+fn shell_command(script: &str) -> std::process::Command {
+    use base64::Engine;
+    // -EncodedCommand skips Windows command-line re-parsing, which would undo the quoting above.
+    let script = format!("$ProgressPreference='SilentlyContinue'\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\n{script}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}");
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut cmd = crate::platform::command("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+        .arg(base64::engine::general_purpose::STANDARD.encode(utf16));
+    cmd
+}
+
+#[cfg(not(windows))]
+fn shell_command(script: &str) -> std::process::Command {
     use std::os::unix::process::CommandExt;
+    let mut cmd = crate::platform::command("/bin/sh");
+    cmd.arg("-c").arg(script).process_group(0);
+    cmd
+}
+
+/// Runs `sh -c` (PowerShell on Windows) in `<root>/files/`, killing the whole process tree on timeout.
+fn run_cmd_step(root_dir: &Path, command: &str, args: &[String]) -> Result<String> {
     let timeout = match args {
         [] => CMD_DEFAULT_TIMEOUT_SECS,
         [flag, secs] if flag == "--timeout" => secs.parse().context("--timeout must be seconds")?,
@@ -1113,17 +1150,14 @@ fn run_cmd_step(root_dir: &Path, command: &str, args: &[String]) -> Result<Strin
     };
     let dir = root_dir.join("files");
     std::fs::create_dir_all(&dir)?;
-    let child = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(command)
+    let child = shell_command(command)
         .current_dir(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .process_group(0)
         .spawn()
-        .context("cmd: failed to start /bin/sh")?;
-    let pgid = child.id() as i32;
+        .context("cmd: failed to start the shell")?;
+    let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -1131,11 +1165,14 @@ fn run_cmd_step(root_dir: &Path, command: &str, args: &[String]) -> Result<Strin
     let out = match rx.recv_timeout(Duration::from_secs(timeout)) {
         Ok(res) => res?,
         Err(_) => {
-            unsafe extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
+            #[cfg(windows)]
+            let _ = crate::platform::command("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output();
+            #[cfg(not(windows))]
             unsafe {
-                kill(-pgid, 9);
+                unsafe extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                kill(-(pid as i32), 9);
             }
             bail!("cmd timed out after {timeout}s");
         }
@@ -2895,7 +2932,11 @@ mod tests {
             "end",
             "end",
             "--out who foreach {{people}}",
-            "cmd 'printf \"%s|\" {{who}} >> out.txt'",
+            if cfg!(windows) {
+                "cmd '[IO.File]::AppendAllText(\"$pwd/out.txt\", {{who}} + \"|\")'"
+            } else {
+                "cmd 'printf \"%s|\" {{who}} >> out.txt'"
+            },
             "end",
             "--out all read_file out.txt",
             "if {{all}} matches '^a; touch pwned\\|'",
@@ -2930,6 +2971,12 @@ mod tests {
         let err = run_cmd_step(&tmp, "sleep 5", &["--timeout".into(), "1".into()]).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn powershell_quoting_doubles_every_quote_it_recognises() {
+        assert_eq!(powershell_quote("a'; rm x; '"), "'a''; rm x; '''");
+        assert_eq!(powershell_quote("\u{2019}$(x)"), "'\u{2019}\u{2019}$(x)'");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::models::{FreeProxyCandidate, GeoInfo, IpKind, ProxyConfig, ProxyProtocol};
+use crate::models::{FreeProxyCandidate, GeoInfo, ProxyConfig, ProxyProtocol};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -791,6 +791,7 @@ pub async fn fetch_free_proxy_candidates() -> Result<Vec<FreeProxyCandidate>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::IpKind;
     use tokio::net::TcpListener;
 
     #[test]

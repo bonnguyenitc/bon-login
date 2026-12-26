@@ -6,3 +6,4 @@
 docs/genlogin-3.0/
 *.swo
 .mcp.json
+/dist/

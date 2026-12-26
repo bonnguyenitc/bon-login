@@ -49,6 +49,9 @@ pub struct ProfileModalState {
     pub cookies_cache_key: std::cell::RefCell<String>,
     pub cookies_cache_status: std::cell::RefCell<Option<Result<String, String>>>,
     pub validation_error: Option<String>,
+    /// Read once when the editor opens, so rendering never touches the disk.
+    pub kernels: Vec<String>,
+    pub templates: Vec<String>,
 }
 
 impl ProfileModalState {
@@ -143,6 +146,8 @@ impl ProfileModalState {
             cookies_cache_key: std::cell::RefCell::new(String::new()),
             cookies_cache_status: std::cell::RefCell::new(None),
             validation_error: None,
+            kernels: crate::kernel::list_kernels().into_iter().map(|k| k.version_label).collect(),
+            templates: Vec::new(),
         }
     }
 
@@ -176,6 +181,7 @@ pub fn render_edit_profile_view(
     saved_groups: &[String],
     proxy_groups: &[(String, usize)],
     saved_proxies: &[SavedProxy],
+    tag_choices: &[String],
     cx: &mut Context<BonLoginApp>,
 ) -> Div {
     let is_edit = modal.draft.is_edit;
@@ -195,6 +201,10 @@ pub fn render_edit_profile_view(
     let brand = p_ref.brand;
     let gpu_spoofing = p_ref.gpu_spoofing;
     let ip_policy = p_ref.ip_policy;
+    let kernel_pin = p_ref.kernel.clone();
+    let locked_country = p_ref.locked_country().map(str::to_string);
+    let country_lock_off = p_ref.home_country == Profile::COUNTRY_OFF;
+    let restore_tabs = p_ref.restore_tabs;
     let gpu_warn = p_ref.gpu_coherence_warning();
     let spoof_canvas = p_ref.spoof_canvas;
     let spoof_audio = p_ref.spoof_audio;
@@ -335,6 +345,35 @@ pub fn render_edit_profile_view(
                 .child(
                     h_flex()
                         .gap_2()
+                        .children((!is_edit && !modal.templates.is_empty()).then(|| {
+                            let app_entity = cx.entity();
+                            let names = modal.templates.clone();
+                            Button::new("edit-use-template")
+                                .with_variant(BonTheme::row_action(cx))
+                                .small()
+                                .label("Use template")
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for name in &names {
+                                        let (app_entity, name) = (app_entity.clone(), name.clone());
+                                        menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                            move |_, window, cx| {
+                                                app_entity.update(cx, |app, cx| {
+                                                    app.open_create_modal_from_template(&name, window, cx);
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                })
+                        }))
+                        .child(
+                            Button::new("edit-save-template")
+                                .with_variant(BonTheme::row_action(cx))
+                                .small()
+                                .label("Save as template")
+                                .tooltip("Saves these settings under the profile name. The proxy, cookies, notes and 2FA are left out")
+                                .on_click(cx.listener(|app, _, _, cx| app.save_modal_as_template(cx))),
+                        )
                         .child(
                             Button::new("edit-cancel-top")
                                 .with_variant(BonTheme::row_action(cx))
@@ -573,13 +612,62 @@ pub fn render_edit_profile_view(
                                 .bg(BonTheme::bg_elevated())
                                 .border_1()
                                 .border_color(BonTheme::border())
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(field_label("Kernel (stays on this version until you change it)"))
+                                        .child(h_flex().gap_1p5().flex_wrap().children(
+                                            std::iter::once((Profile::KERNEL_LATEST.to_string(), "Default".to_string()))
+                                                .chain(modal.kernels.iter().map(|k| (k.clone(), k.clone())))
+                                                .map(|(value, label)| {
+                                                    let active = if value == Profile::KERNEL_LATEST {
+                                                        kernel_pin.is_empty() || kernel_pin == value
+                                                    } else {
+                                                        kernel_pin == value
+                                                    };
+                                                    Button::new(SharedString::from(format!("kernel-{value}")))
+                                                        .small()
+                                                        .with_variant(BonTheme::toggle_pill(cx, active))
+                                                        .label(label)
+                                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                                            if let Some(m) = app.modal.as_mut() {
+                                                                m.draft.profile.kernel = value.clone();
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                }),
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(field_label("On launch"))
+                                        .child(h_flex().gap_1p5().children(
+                                            [("Open start URLs", false), ("Reopen last tabs", true)].map(|(label, value)| {
+                                                Button::new(label)
+                                                    .small()
+                                                    .with_variant(BonTheme::toggle_pill(cx, restore_tabs == value))
+                                                    .label(label)
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        if let Some(m) = app.modal.as_mut() {
+                                                            m.draft.profile.restore_tabs = value;
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                            }),
+                                        )),
+                                )
                                 // Browser & Operating System (GenLogin Overview Row 1)
                                 .child(
                                     h_flex()
                                         .w_full()
                                         .justify_between()
                                         .items_center()
-                                        .child(field_label("Browser (fingerprint-chromium 148)"))
+                                        .child(field_label("Browser"))
                                         .child(
                                             h_flex().gap_1p5().children(
                                                 BrowserBrand::ALL.into_iter().map(|b| {
@@ -908,11 +996,11 @@ pub fn render_edit_profile_view(
                                                         .gap_1()
                                                         .flex_wrap()
                                                         .children(
-                                                            Profile::PRESET_TAGS.into_iter().map(|tag| {
+                                                            tag_choices.iter().map(|tag| {
                                                                 let active = cur_tags
                                                                     .iter()
                                                                     .any(|t| t.eq_ignore_ascii_case(tag));
-                                                                let tag_s = tag.to_string();
+                                                                let tag_s = tag.clone();
                                                                 Button::new(SharedString::from(format!(
                                                                     "modal-tag-{tag}"
                                                                 )))
@@ -1101,6 +1189,40 @@ pub fn render_edit_profile_view(
                                                 })),
                                         ),
                                 )
+                                .children((proxy_mode == ProxyEditMode::SavedPool).then(|| {
+                                    let auto = locked_country.is_none() && !country_lock_off;
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(field_label("Country lock"))
+                                        .children(locked_country.clone().map(|c| {
+                                            Button::new("country-lock-current")
+                                                .small()
+                                                .with_variant(BonTheme::toggle_pill(cx, true))
+                                                .label(format!("Only {c}"))
+                                        }))
+                                        .children([("Next IP", Profile::COUNTRY_AUTO, auto), ("Off", Profile::COUNTRY_OFF, country_lock_off)].map(
+                                            |(label, value, active)| {
+                                                Button::new(SharedString::from(format!("country-lock-{value}")))
+                                                    .small()
+                                                    .with_variant(BonTheme::toggle_pill(cx, active))
+                                                    .label(label)
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        if let Some(m) = app.modal.as_mut() {
+                                                            m.draft.profile.home_country = value.to_string();
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(BonTheme::text_muted())
+                                                .child("Launch is blocked when the proxy leaves this country"),
+                                        )
+                                }))
                                 .children((proxy_mode == ProxyEditMode::Direct).then(|| {
                                     div()
                                         .w_full()
@@ -1607,7 +1729,7 @@ pub fn render_edit_profile_view(
                                                     Button::new("gpu-native")
                                                         .small()
                                                         .disabled(
-                                                            os_platform != PlatformType::MacOS,
+                                                            os_platform != PlatformType::HOST,
                                                         )
                                                         .with_variant(BonTheme::toggle_pill(
                                                             cx,

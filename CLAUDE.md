@@ -1,6 +1,6 @@
 # BonLogin — Architecture & Engineering Constitution (`CLAUDE.md`)
 
-> **Mục tiêu tối thượng:** Xây dựng ứng dụng Anti-Detect / Multilogin Browser Desktop cho **macOS** viết **thuần 100% bằng Rust (`GPUI`)**, điều khiển nhân **`adryfish/fingerprint-chromium`** và tương thích hoàn toàn với **`Patchright`** cũng như **`agent-browser`** (hoặc chạy trực tiếp không qua Node/Python daemon).
+> **Mục tiêu tối thượng:** Xây dựng ứng dụng Anti-Detect / Multilogin Browser Desktop cho **macOS và Windows 10/11** viết **thuần 100% bằng Rust (`GPUI`)**, điều khiển nhân **`adryfish/fingerprint-chromium`** và tương thích hoàn toàn với **`Patchright`** cũng như **`agent-browser`** (hoặc chạy trực tiếp không qua Node/Python daemon).
 >
 > Tài liệu này là **hiến pháp kỹ thuật** chống lan man (anti-scope-creep). Mọi quyết định thiết kế và code phải tuân thủ nghiêm ngặt các quy tắc dưới đây.
 
@@ -20,7 +20,10 @@ Agents working in this repository MUST proactively use the 12 TypeSafe Jev MCP j
 
 ## 1. Triết lý & Ranh giới Kiến trúc (Non-Negotiables)
 
-1. **100% Pure Rust trên Desktop (macOS-first):**
+1. **100% Pure Rust trên Desktop (macOS + Windows):**
+   - Mọi khác biệt hệ điều hành nằm trong `src/platform.rs` (Win32 qua FFI, zip, hộp thoại file, tạo process không nháy console). Không gọi `Command::new` trực tiếp ngoài test: dùng `platform::command`.
+   - SF Symbols không có trên Windows: thêm symbol mới phải kèm ký tự thay thế trong `src/ui/theme.rs` (có test chặn). Phím tắt dùng `shortcut_modifier!()` trong `main.rs`, không viết cứng `cmd-`.
+   - Windows không có `SingletonLock`: profile đang mở được nhận biết qua `lockfile`; dừng êm bằng `WM_CLOSE` thay cho `SIGTERM`.
    - Giao diện người dùng: **`gpui-kit = "0.9.0"`** (gói tích hợp chính thức từ `longbridge/gpui-component` gồm `gpui-pre = "=0.3.11"`, `gpui-component` và `gpui-kit-assets`, render GPU 120fps).
    - **KHÔNG** nhúng Electron, Tauri/WebView, Python runtime hay Node.js runtime để mở trình duyệt cơ bản.
 2. **Cách kết hợp `fingerprint-chromium` + `Patchright` + `agent-browser` trong kiến trúc Pure Rust:**
@@ -31,8 +34,12 @@ Agents working in this repository MUST proactively use the 12 TypeSafe Jev MCP j
      - **Headless CLI Control Plane & Stealth Guardrails (`bon-login list|launch|stop|sync|agent`):** Binary `bon-login` hỗ trợ AI Agent điều khiển trực tiếp từ terminal (`bon-login list`, `bon-login launch <id|name> [--pin-tab <tag>] [--url <u>]`, `bon-login sync <id>`, `bon-login stop <id|--all>`, và `bon-login agent <id> <args...>`). Chế độ `bon-login agent` tự động chặn các cờ/lệnh CDP `Emulation.*` làm lộ vân tay (`set viewport|device|geo|media|headers`, `--user-agent`, `--proxy`) và đồng bộ trạng thái 2 chiều với giao diện GPUI qua `bon_runtime.json`.
      - **Quy tắc Bắt buộc Đồng bộ 1:1 giữa UI và CLI (Default UI ↔ CLI Parity):** Mọi tính năng mới hoặc thay đổi hành vi trong BonLogin **bắt buộc phải được triển khai đồng thời trên cả giao diện GPUI (`src/ui/`) lẫn Headless CLI (`src/launcher.rs` + `print_cli_help`)** làm mặc định, tuyệt đối không đợi người dùng nhắc.
      - **KHÔNG nhúng `jev-ultrafast` vào lõi:** Vì `jev-ultrafast` gọi `Emulation.setDeviceMetricsOverride` và tiêm `window.__jevFast` vào Main World, làm hỏng vân tay Viewport/DOM trên BrowserScan/CreepJS.
+   - **Live view (một cửa sổ cho mọi profile):** GUI mở profile ở chế độ `docked`: Chromium vẫn là process headful riêng, dylib trong `build.rs` chỉ đặt cửa sổ về alpha 0 và bỏ icon Dock. Không dùng headless, không `orderOut`/minimize (trang sẽ thành `hidden`), không `Runtime.enable`/`Emulation.*`. Marker `profiles/<id>/bon_docked` là nguồn sự thật. Thông báo gửi tới dylib định danh bằng UUID trong `ws_url`, không bằng cổng (cổng công bố là của `cdp_guard`).
+   - **Ghim an toàn cho tài khoản:** lần mở thành công đầu tiên ghim `kernel` và `home_country` của profile (`Database::pin_after_launch`). Không bao giờ tự nâng kernel của profile đã có lịch sử; proxy đổi quốc gia thì chặn trước khi spawn Chromium.
+   - **Extension:** CRX tải từ store phải qua `verify_crx3(.., true)` (chữ ký chủ sở hữu + Chrome Web Store).
+   - **MCP (`src/mcp.rs`):** mỗi tool là một lệnh CLI, mỗi lần gọi chỉ một profile; không mở tool xóa dữ liệu hay xuất bí mật.
 3. **Giải quyết triệt để 6 "Bẫy" thực tế của `adryfish/fingerprint-chromium` ngay trong nhân Rust:**
-   - **Bẫy 1 (Proxy có `user:pass`, SOCKS5 Auth & Rò rỉ DNS):** Chromium CLI (`--proxy-server`) không nhận `user:pass`. BonLogin giải quyết bằng **Module `proxy_tunnel` viết thuần bằng `tokio` trong Rust**: Mở một cổng local `http://127.0.0.1:<ephemeral_port>` không mật khẩu cho từng Profile đang chạy, tự động đóng gói xác thực chuyển tiếp lên upstream `HTTP Proxy` (kèm header `Proxy-Authorization: Basic ...`) hoặc `SOCKS5 Proxy` (RFC 1928/1929 Username/Password handshake). **Tuyệt đối không phân giải DNS ở máy Mac**: với SOCKS5 phải gửi thẳng tên miền (ATYP `0x03` Domain Name) cho proxy từ xa tự phân giải, đồng thời truyền cờ `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` cho Chromium để chặn đứt mọi rò rỉ DNS local.
+   - **Bẫy 1 (Proxy có `user:pass`, SOCKS5 Auth & Rò rỉ DNS):** Chromium CLI (`--proxy-server`) không nhận `user:pass`. BonLogin giải quyết bằng **Module `proxy_tunnel` viết thuần bằng `tokio` trong Rust**: Mở một cổng local `http://127.0.0.1:<ephemeral_port>` không mật khẩu cho từng Profile đang chạy, tự động đóng gói xác thực chuyển tiếp lên upstream `HTTP Proxy` (kèm header `Proxy-Authorization: Basic ...`) hoặc `SOCKS5 Proxy` (RFC 1928/1929 Username/Password handshake). **Tuyệt đối không phân giải DNS ở máy Mac**: với SOCKS5 phải gửi thẳng tên miền (ATYP `0x03` Domain Name) cho proxy từ xa tự phân giải, còn Chromium chỉ gửi hostname qua `CONNECT` tới tunnel nên không phân giải DNS local. **Không truyền `--host-resolver-rules`**: Chromium 148 hiện infobar "unsupported flag" cho cờ này.
    - **Bẫy 2 (Lộ thương hiệu `Chromium` & lệch `platform-version` trong Client Hints):** Luôn ép cứng `--fingerprint-brand=Chrome`, `--fingerprint-brand-version=<exact_chromium_version>` (ví dụ `148.0.7778.215`), và truyền khớp `--fingerprint-platform-version=<os_version>` (ví dụ Windows 11 = `15.0.0`, macOS = `15.2.0`) để không bị CreepJS/PixelScan bắt lỗi OS Mismatch.
    - **Bẫy 3 (Lệch GPU trên BrowserScan khi chạy macOS):** Trên macOS Apple Silicon / Intel có GPU thật, mặc định bật `--disable-spoofing=gpu` (cho phép WebGL/WebGPU passthrough phần cứng thật của Mac, xanh 100% trên BrowserScan) trong khi **vẫn giữ nguyên** C++ noise cho Canvas, Audio, Fonts, ClientRects, CPU, RAM theo `--fingerprint=<seed>`. Nếu người dùng chọn giả lập Windows (`--fingerprint-platform=windows`), mới bật GPU spoofing của `adryfish`.
    - **Bẫy 4 (Rò rỉ WebRTC qua STUN/Interface phụ trên macOS):** Ngoài `--disable-non-proxied-udp` và `--webrtc-ip-handling-policy=disable_non_proxied_udp`, luôn khóa cứng thêm `--force-webrtc-ip-handling-policy` và `--enforce-webrtc-ip-permission-check`.
@@ -117,7 +124,7 @@ sequenceDiagram
         end
     end
     UI->>Sup: Xóa DevToolsActivePort cũ & Spawn Chromium (--remote-debugging-port=0)
-    Sup->>Chr: Truyền cờ adryfish + Patchright Stealth + --host-resolver-rules
+    Sup->>Chr: Truyền cờ adryfish + Patchright Stealth + --proxy-server (tunnel)
     Chr-->>Sup: Ghi <port> (dòng 1) & <ws_path> (dòng 2) vào DevToolsActivePort
     Sup-->>UI: Running { pid, cdp_port, ws_url, tunnel_port }
     User->>UI: Click [Copy Agent CLI]
@@ -141,9 +148,14 @@ bon-login/
     ├── main.rs                # Điểm vào GPUI App, khởi tạo Window & RuntimeSupervisor cleanup hook
     ├── models.rs              # Deep Profile coherence invariants, ProxyConfig, SavedProxy, GeoInfo, TOTP
     ├── db.rs                  # Deep Workspace module (SQLite 5 bảng + sidecars theo root_dir cô lập test)
+    ├── platform.rs            # Khác biệt macOS / Windows (Win32 FFI, zip, file dialog)
+    ├── kernel.rs              # Kernel adryfish + kernel người dùng tự thêm, ghim theo profile, kiểm SHA-256
+    ├── schedule.rs            # Lịch chạy flow (bảng `schedules`, claim nguyên tử)
+    ├── mcp.rs                 # MCP server stdio, mỗi tool gọi một lệnh CLI
     ├── proxy_tunnel.rs        # Tokio local HTTP proxy -> Upstream HTTP/SOCKS5 (ATYP 0x03, JoinSet)
     ├── cdp_guard.rs           # Relay CDP loopback: chèn Runtime.setMaxCallStackSizeToCapture{size:0} sau mọi Runtime.enable
     ├── geoip.rs               # Kiểm tra Proxy qua local tunnel (timeout 8s) -> IP, Timezone, Locale
+    ├── live.rs                # Phiên Live view của một profile: tab, screencast JPEG, input qua CDP (socket + thread riêng)
     ├── launcher.rs            # Kernel locator, cờ Stealth, Raw-WS CDP, Cookie normalizer & RuntimeSupervisor
     ├── extensions.rs          # Deep Extensions module (CRX2/3 key, MV3 agent shim, CWS sync & unpack)
     ├── flows.rs               # Deep AgentFlows module (Snapshot refs, stable locators, heal & 0-token replay)
@@ -154,6 +166,7 @@ bon-login/
         ├── profile_list.rs    # Bảng Profile/Trash ảo hóa 120fps & Detail Drawer (0 disk I/O lúc render)
         ├── profile_modal.rs   # Màn hình Tạo / Sửa Profile (Overview, Fingerprint, Proxy, Cookies, Bookmarks)
         ├── workspace_views.rs # Các màn hình Quản lý Proxies, Extensions & Groups
+        ├── live_view.rs       # Màn hình Live: mỗi profile là một ô trong cùng cửa sổ, nhận chuột/phím/IME
         ├── flow_builder.rs    # Flow Builder kéo thả (palette khối, sắp xếp, sửa tham số, chạy + highlight bước)
         └── popup_modals.rs    # Các hộp thoại Popup đóng gói trạng thái riêng (Clone, EditProxy, Flows...)
 ```
@@ -233,7 +246,7 @@ vec![
     // 3. Khóa DNS qua Proxy Tunnel & Chống rò rỉ WebRTC UDP tuyệt đối (khi có Proxy)
     // (Nếu có local_proxy_port):
     // format!("--proxy-server=http://127.0.0.1:{}", local_proxy_port),
-    // "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string(),
+    // Không truyền --host-resolver-rules (Chromium 148 báo cờ không hỗ trợ); hostname đi qua CONNECT.
     "--disable-non-proxied-udp".to_string(),
     "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
     "--force-webrtc-ip-handling-policy".to_string(),
@@ -252,6 +265,10 @@ vec![
     "--disable-component-update".to_string(),
     "--no-pings".to_string(),
     "--disable-domain-reliability".to_string(),
+    // Cửa sổ bị che / chạy nền vẫn render: flow trên nhiều profile cùng lúc không bị treo.
+    "--disable-backgrounding-occluded-windows".to_string(),
+    "--disable-renderer-backgrounding".to_string(),
+    "--disable-background-timer-throttling".to_string(),
 
     // 5. Để Chromium tự cấp phát cổng CDP trống (tránh race condition) và ghi vào DevToolsActivePort
     "--remote-debugging-port=0".to_string(),
